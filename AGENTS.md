@@ -20,6 +20,7 @@
 本專案支援 **macOS** 與 **Windows** 系統。由於系統底層指令不同，在開發或重構以下功能時需特別注意平台相容性：
 
 ### 1. Google Chrome 路徑偵測
+* 可覆寫設定（issue #36）：`resolve_browser_path` 優先序為 CLI `--browser-path` > 環境變數 `ASK_BRIDGE_BROWSER_PATH` > `config.json` 的 `browserPath` > 自動偵測；設定值不存在時直接報錯、不退回 Chrome。自訂瀏覽器的 profile 預設為 `~/.config/ask-bridge/<瀏覽器名稱>-profile`，或以 `--browser-profile-dir` / `ASK_BRIDGE_BROWSER_PROFILE_DIR` / `browserProfileDir` 指定；`ask-bridge config --browser-path <PATH>` 可持久化設定（空字串清除），寫入採欄位合併、不覆蓋其他設定。
 * **macOS** 預設路徑：`/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`
 * **Windows** 偵測邏輯（於 `src/main.rs:find_chrome_path` 實作）：
   1. 優先查詢系統 `Program Files` 底下的 Chrome 安裝路徑。
@@ -57,20 +58,9 @@
 
 ---
 
-## 🚀 版本升級與釋出 (Bump & Release)
+## 🚀 發版 (Bump & Release)
 
-當需要更新專案版本時，請務必載入專案內置的 AI 代理人專用技能：
-* **技能路徑**：`.agents/skills/bump-and-release/SKILL.md`
-
-### ⚠️ 版本更新必須同步修改的 6 個檔案：
-1. `Cargo.toml` (`version`)
-2. `package.json` (`version`)
-3. `src/main.rs` (`#[command(version)]` 巨集)
-4. `install.ps1` (`$Version` 變數)
-5. `install.sh` (`VERSION` 變數)
-6. `scripts/ask.sh` (`VERSION` 變數)
-
-*修改完後，必須執行 `cargo check` 或 `cargo build` 來自動更新 `Cargo.lock`。最後，完成 Git 提交（Commit）與推送（Push）後，必須建立帶有 `vX.Y.Z` 格式的 Git Tag 並推送到遠端倉庫。*
+使用者說「發版」、「release」或「bump version」時，載入並完整執行 `.agents/skills/bump-and-release/SKILL.md`。版本號判斷、版本檔、CHANGELOG、CI 閘門、tag、GitHub Release 與 npm 發布全部依該技能自動完成，過程中不需向使用者確認。
 
 ---
 

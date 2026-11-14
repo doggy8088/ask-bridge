@@ -30,15 +30,18 @@
 - **100% Rust 核心**：快速、輕量，編譯後即可執行。
 - **多 provider 支援**：使用 `--provider chatgpt|gemini|claude|grok` 選擇 ChatGPT、Gemini、Claude 或 Grok。
 - **全域 provider 設定**：可在 `~/.config/ask-bridge/config.json` 指定預設 provider，CLI 的 `--provider` 會覆蓋設定檔。
+- **可指定瀏覽器**：可用 `--browser-path`、環境變數 `ASK_BRIDGE_BROWSER_PATH` 或設定檔 `browserPath` 改用 ego lite、Brave、Edge、Chromium 等 Chromium 系列瀏覽器，並依瀏覽器使用獨立 profile。
 - **真實瀏覽器自動化**：直接控制監聽 `9223` port 的 Chrome debug profile。
 - **持久登入狀態**：使用專屬本機 profile 目錄 `~/.config/ask-bridge/chrome-profile`，避免重複登入。
 - **回覆輸出**：所選 provider 產生回覆時，將內容輸出到終端機。
 - **思考動畫**：等待 provider 回覆時，在終端機顯示旋轉 spinner，開始輸出內容後自動清除。
+- **ChatGPT 生圖進度**：讀取網頁上的圖片生成百分比，配合生成狀態與圖片載入狀態判斷完成；終端機與 `--verbose` 可顯示進度。
 - **智慧分頁管理**：可重用既有 provider 分頁、聚焦分頁，或開啟新分頁，避免分頁過度增加。
 - **Pipe 與 stdin 支援**：支援透過 standard input 傳入 prompt，例如 `cat report.txt | ask-bridge "summarize this"`。
 - **圖片與文件上傳**：可透過 `--image` 附上圖片（支援 ChatGPT、Claude 與 Grok），或透過 `--file` 附上文件（PDF、Word、Excel、純文字、Markdown、JSON 等皆可），一次可指定多個檔案；Gemini 目前支援 `--file`，不支援 `--image` 圖片輸入。
 - **模型與推理模式切換**：使用 `--model` 選模型或 Grok 模式，並以 `--reasoning` 分別控制 ChatGPT 推理強度或 Gemini 延伸思考。
 - **接續既有對話**：使用 `--session`、`--session-id` 或 `--session-url` 指定既有對話，再從終端機送出新的 prompt；Grok 對話使用 `grok.com/c/<ID>`。
+- **臨時聊天**：使用 `--temporary` 建立不保留於一般聊天歷史的臨時對話（ChatGPT／Gemini 的 Temporary Chat、Claude 的 Incognito Chat）；送出前會先確認已進入臨時模式，無法確認時直接中止、不送出問題。Grok 尚未支援。
 - **回應超時**：使用 `--timeout <秒數>` 設定等待回應上限，預設為 `300` 秒。
 - **預設安靜模式與 verbose 模式**：預設只輸出最終回覆；加上 `--verbose` 可顯示背景瀏覽器控制流程。
 - **版本資訊**：使用 `-v` 或 `--version` 顯示目前版本號。
@@ -181,6 +184,24 @@ ask-bridge config
 ask-bridge --provider chatgpt "請摘要這段內容。"
 ```
 
+#### 指定瀏覽器（Chromium 系列）
+
+預設自動偵測 Google Chrome。若要改用其他 Chromium 系列瀏覽器（例如 ego lite、Brave、Microsoft Edge、Chromium），可用 `ask-bridge config` 持久設定，或用環境變數／CLI 參數覆寫。優先序為：CLI 參數 > 環境變數 > 設定檔 > Chrome 自動偵測。
+
+```bash
+# 持久設定（寫入 ~/.config/ask-bridge/config.json 的 browserPath）
+ask-bridge config --browser-path "/Applications/ego lite.app/Contents/MacOS/ego lite"
+
+# 一次性覆寫
+ask-bridge --browser-path "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser" "請摘要這段內容。"
+ASK_BRIDGE_BROWSER_PATH="/usr/bin/chromium" ask-bridge "請摘要這段內容。"
+
+# 清除設定（傳入空字串）
+ask-bridge config --browser-path ""
+```
+
+自訂瀏覽器預設使用獨立的 profile 目錄 `~/.config/ask-bridge/<瀏覽器名稱>-profile`（例如 `ego-lite-profile`），避免不同瀏覽器共用同一個 profile；也可用 `--browser-profile-dir`、`ASK_BRIDGE_BROWSER_PROFILE_DIR` 或設定檔的 `browserProfileDir` 明確指定。設定的瀏覽器路徑不存在時會直接報錯，不會自動退回 Google Chrome。更換瀏覽器後，請先用該瀏覽器執行一次 `ask-bridge login` 完成登入。
+
 ### 2. 直接提問
 
 將 prompt 作為 argument 傳入：
@@ -211,6 +232,32 @@ ask-bridge "誰是保哥？" --new
 此模式只會開啟並使用新的所選 provider 分頁。執行前已存在的 provider
 分頁與其他網站分頁都會保留；若無法唯一辨識新分頁，命令會停止且不會改用
 或關閉既有分頁。
+
+#### 臨時聊天（`--temporary`）
+
+使用 `--temporary` 可建立不保留於一般聊天歷史的臨時對話，適合一次性或
+較敏感的內容：
+
+```bash
+ask-bridge --provider chatgpt --temporary "請分析這份資料"
+ask-bridge --provider gemini --temporary "請分析這份資料"
+ask-bridge --provider claude --temporary "請分析這份資料"
+```
+
+Grok 尚未支援 `--temporary`，命令會在送出前直接回報錯誤。
+
+`--temporary` 自動包含 `--new` 的效果（每次都開新分頁），且不可與
+`--session`／`--session-id`／`--session-url` 同時使用；模型切換、推理模式、
+附件與 `-o`／`-i` 輸出等既有功能維持不變。
+
+三個 provider 進入臨時模式的方式不同：ChatGPT 透過
+`?temporary-chat=true` 參數開啟並以頁面標示驗證；Gemini 需點按頁面的
+「Temporary chat」（僅個人 Google 帳號提供）；Claude 需點按右上角的
+Incognito（鬼魂圖示）按鈕。送出問題前，ask-bridge 會確認頁面已進入臨時
+模式；無法確認時會直接中止並且不送出問題，避免內容被誤存入一般聊天
+歷史。請注意，臨時模式由各 provider 定義：對話仍可能依其政策在伺服器端
+短暫保留（例如 Gemini 最長 72 小時、Claude Incognito 約 30 天），並非
+即時刪除。
 
 ### 4. 接續既有對話
 
@@ -335,9 +382,21 @@ ask-bridge "幫我檢查這段程式碼有沒有問題。" --file src/main.rs
 ask-bridge "請對照這張設計圖與規格文件，指出不一致的地方。" --image design.png --file spec.docx
 ```
 
-#### 顯示上傳結果
+#### 下載生成圖片
 
 provider 回覆後，可使用 `-i` / `--image-output` 指定生成圖片的下載路徑（資料夾或檔案路徑）。
+
+```bash
+ask-bridge --provider chatgpt "請產生一張茶壺插畫" --image-output /tmp/teapot.png --verbose
+```
+
+ChatGPT 顯示圖片生成百分比時，工具會持續讀取進度，避免將生成中的預覽圖當成完成結果。百分比達到 100% 或進度欄位消失後，仍會確認生成已結束且圖片載入完成，再下載圖片；若網頁沒有百分比，則沿用生成狀態與圖片就緒檢查。等待仍受 `--timeout` 限制。
+
+回覆中的引用來源 favicon 與來源卡片不會被當成生成圖片，純文字回覆的圖片掃描會立即結束。未指定 `-i` 時，圖片下載失敗只會顯示警告，不影響回覆輸出與 `-o` 檔案寫入；指定 `-i` 時，圖片下載失敗仍會以非零狀態結束。
+
+若已偵測到本次 ChatGPT 回覆的生圖進度或候選圖片，但回覆未能在期限內完成，工具會以非零狀態結束，且不會以空內容覆寫 `--output` 檔案；不會因為顯示 100% 就略過圖片就緒檢查。
+
+ChatGPT 的多張生成圖片必須全部取得才會回報下載成功；部分圖片無法取得時會重試至逾時，而不會將部分成果誤報為完整下載。此規則僅適用於 ChatGPT，不變更 Gemini 與 Claude 的既有下載行為。
 
 ### 11. 切換模型與推理模式
 
@@ -354,7 +413,7 @@ ask-bridge --provider grok "快速整理這個主題。" --model fast
 
 參數規則：
 
-- **ChatGPT**：`--reasoning` 支援 `auto`、`instant`、`medium`、`high`，也接受 `智慧`、`即時`、`中`、`中等`、`高` 等對應別名。
+- **ChatGPT**：`--reasoning` 支援 `instant`、`medium`、`high`、`xhigh`，也接受 `即時`、`中`、`中等`、`高`、`極高` 等對應別名。新版 ChatGPT 的推理強度滑桿已移除「自動」，`auto` 只保留給仍提供該選項的介面。ask-bridge 一律使用 ChatGPT 的「對話（Chat）」模式；若撰寫器停在「工作（Work）」模式，會在送出前自動切回。
 - **Gemini**：`--reasoning extended` 選擇 Extended Thinking；可省略 `--model`，或搭配實際存在的 Pro 模型。
 - **Claude**：不支援 `--reasoning`；`--model` 的 Sonnet、Opus、Haiku 選擇流程維持不變。
 - **Grok**：`--model` 支援 `auto`、`fast`、`expert`、`build`、`heavy`；支援 `--image`，不支援 `--reasoning`、`--file` 與 `--image-output`。

@@ -98,6 +98,31 @@ impl Provider {
         }
     }
 
+    /// URL used to open a fresh temporary chat. ChatGPT accepts the
+    /// `temporary-chat=true` query parameter; Gemini and Claude have no URL
+    /// switch, so they start from the normal new-chat page and the temporary
+    /// mode is enabled through the page UI instead (see
+    /// `ensure_temporary_chat`).
+    fn temporary_start_url(self) -> &'static str {
+        match self {
+            Provider::ChatGpt => "https://chatgpt.com/?temporary-chat=true",
+            Provider::Gemini => "https://gemini.google.com/app",
+            Provider::Claude => "https://claude.ai/new",
+            // Grok has no temporary mode. `--temporary` is rejected before this
+            // URL is used; the arm exists so the provider match stays exhaustive.
+            Provider::Grok => "https://grok.com/",
+        }
+    }
+
+    /// The provider's own name for its temporary mode.
+    fn temporary_mode_name(self) -> &'static str {
+        match self {
+            Provider::ChatGpt | Provider::Gemini => "Temporary chat",
+            Provider::Claude => "Incognito chat",
+            Provider::Grok => "Temporary chat",
+        }
+    }
+
     fn owns_url(self, url: &str) -> bool {
         Self::from_url(url) == Some(self)
     }
@@ -149,7 +174,18 @@ impl Provider {
 
     fn ready_check_js(self) -> &'static str {
         match self {
-            Provider::ChatGpt => r#"() => document.getElementById('prompt-textarea') !== null"#,
+            Provider::ChatGpt => {
+                r#"() => {
+                    const hasAuthButton = Array.from(document.querySelectorAll('a, button'))
+                        .some((el) => el.getClientRects().length > 0 &&
+                            /^(log in|login|sign in|sign up|登入|登錄|登录|註冊|注册|免費註冊)$/i.test((el.textContent || '').trim()));
+                    return document.querySelector('[data-composer-markdown][contenteditable="true"]') !== null ||
+                           document.getElementById('prompt-textarea') !== null ||
+                           document.querySelector('[data-testid="login-form"]') !== null ||
+                           /\/(auth|login|signup)(\/|$)/i.test(window.location.pathname) ||
+                           hasAuthButton;
+                }"#
+            }
             Provider::Gemini => {
                 r#"() => {
                     return document.querySelector('div[role="textbox"][aria-label*="Gemini"]') !== null ||
@@ -210,7 +246,8 @@ impl Provider {
                                 return /^(log in|login|sign in|sign up|登入|登錄|登录|註冊|注册)$/i.test(text);
                             });
 
-                        const composer = document.querySelector('#prompt-textarea') ||
+                        const composer = document.querySelector('[data-composer-markdown][contenteditable="true"]') ||
+                            document.querySelector('#prompt-textarea') ||
                             document.querySelector('[data-testid="composer-text-input"]') ||
                             document.querySelector('textarea[placeholder*="Message"]') ||
                             document.querySelector('textarea[placeholder*="訊息"]') ||
@@ -226,7 +263,9 @@ impl Provider {
                             document.querySelector('button[aria-label*="User"]') ||
                             document.querySelector('button[aria-label*="user"]') ||
                             document.querySelector('button[aria-label*="帳戶"]') ||
-                            document.querySelector('button[aria-label*="使用者"]');
+                            document.querySelector('button[aria-label*="使用者"]') ||
+                            document.querySelector('button[aria-label*="個人檔案"]') ||
+                            document.querySelector('button[aria-label*="个人资料"]');
 
                         return {
                             account: isVisible(accountMenu),
@@ -386,7 +425,9 @@ impl Provider {
 
     fn assistant_selector(self) -> &'static str {
         match self {
-            Provider::ChatGpt => "[data-message-author-role=\"assistant\"], .agent-turn",
+            Provider::ChatGpt => {
+                "[data-message-author-role=\"assistant\"], .agent-turn, [data-content-search-unit-key$=\":assistant\"], [data-chatgpt-search-message-ids]:has([data-testid=\"generated-image-gallery\"])"
+            }
             Provider::Gemini => "model-response",
             Provider::Claude => ".font-claude-response",
             Provider::Grok => "[data-testid=\"assistant-message\"]",
@@ -396,7 +437,7 @@ impl Provider {
     fn latest_response_selector(self) -> &'static str {
         match self {
             Provider::ChatGpt => {
-                "[data-message-author-role=\"assistant\"], .agent-turn, model-response, .model-response, [data-test-id*=\"response\"], [data-testid*=\"response\"]"
+                "[data-message-author-role=\"assistant\"], .agent-turn, [data-content-search-unit-key$=\":assistant\"], [data-chatgpt-search-message-ids]:has([data-testid=\"generated-image-gallery\"]), model-response, .model-response, [data-test-id*=\"response\"], [data-testid*=\"response\"]"
             }
             Provider::Gemini => "model-response",
             Provider::Claude => ".font-claude-response",
@@ -406,7 +447,7 @@ impl Provider {
 
     fn response_content_selector(self) -> &'static str {
         match self {
-            Provider::ChatGpt => "",
+            Provider::ChatGpt => "[data-markdown-text-style=\"assistant-message\"]",
             Provider::Gemini => {
                 "message-content, .markdown, structured-content-container.model-response-text"
             }
@@ -417,7 +458,12 @@ impl Provider {
 
     fn composer_selectors_json(self) -> &'static str {
         match self {
-            Provider::ChatGpt => r##"["#prompt-textarea"]"##,
+            Provider::ChatGpt => {
+                r##"[
+                    "[data-composer-markdown][contenteditable=\"true\"]",
+                    "#prompt-textarea"
+                ]"##
+            }
             Provider::Gemini => {
                 r#"[
                     "div[role=\"textbox\"][aria-label*=\"Gemini\"]",
@@ -448,6 +494,7 @@ impl Provider {
                 r##"[
                     "[data-testid=\"send-button\"]",
                     "#composer-submit-button",
+                    "form[data-chatgpt-composer] button[type=\"submit\"]",
                     "button[aria-label*=\"Send\"]",
                     "button[aria-label*=\"傳送\"]",
                     "button[aria-label*=\"发送\"]"
@@ -522,6 +569,7 @@ enum ReasoningRequest {
     ChatGptInstant,
     ChatGptMedium,
     ChatGptHigh,
+    ChatGptExtraHigh,
     GeminiExtended,
 }
 
@@ -529,9 +577,12 @@ impl ReasoningRequest {
     fn target_aliases(self) -> &'static [&'static str] {
         match self {
             ReasoningRequest::ChatGptAuto => &["auto", "自動", "智慧"],
-            ReasoningRequest::ChatGptInstant => &["instant", "即時"],
+            ReasoningRequest::ChatGptInstant => &["instant", "即時", "即时"],
             ReasoningRequest::ChatGptMedium => &["medium", "中", "中等"],
             ReasoningRequest::ChatGptHigh => &["high", "高"],
+            ReasoningRequest::ChatGptExtraHigh => {
+                &["extra high", "xhigh", "very high", "max", "極高", "极高"]
+            }
             ReasoningRequest::GeminiExtended => &["extended thinking", "延伸思考"],
         }
     }
@@ -564,9 +615,12 @@ fn normalize_option_label(value: &str) -> String {
 fn parse_chatgpt_reasoning(value: &str) -> Option<ReasoningRequest> {
     match normalize_option_label(value).as_str() {
         "auto" | "自動" | "智慧" => Some(ReasoningRequest::ChatGptAuto),
-        "instant" | "即時" => Some(ReasoningRequest::ChatGptInstant),
+        "instant" | "即時" | "即时" => Some(ReasoningRequest::ChatGptInstant),
         "medium" | "中" | "中等" => Some(ReasoningRequest::ChatGptMedium),
         "high" | "高" => Some(ReasoningRequest::ChatGptHigh),
+        "xhigh" | "extrahigh" | "veryhigh" | "極高" | "极高" => {
+            Some(ReasoningRequest::ChatGptExtraHigh)
+        }
         _ => None,
     }
 }
@@ -622,7 +676,7 @@ fn resolve_selection_plan(
         (_, None) => None,
         (Provider::ChatGpt, Some(value)) => Some(parse_chatgpt_reasoning(value).ok_or_else(|| {
             format!(
-                "Unsupported ChatGPT reasoning '{value}'. Supported values: auto, instant, medium, high"
+                "Unsupported ChatGPT reasoning '{value}'. Supported values: auto, instant, medium, high, xhigh"
             )
         })?),
         (Provider::Gemini, Some(value)) => Some(parse_gemini_reasoning(value).ok_or_else(|| {
@@ -715,7 +769,7 @@ fn parse_chatgpt_agent_prompt(prompt: &str) -> Option<ChatGptAgentPrompt<'_>> {
 
 #[derive(Parser)]
 #[command(name = "ask-bridge")]
-#[command(version = "0.2.13")]
+#[command(version = "0.3.1")]
 #[command(disable_version_flag = true)]
 #[command(about = "AI browser CLI - Ask ChatGPT, Gemini, Claude or Grok from your Terminal with your subscription", long_about = None)]
 struct Cli {
@@ -731,6 +785,22 @@ struct Cli {
     #[arg(long, short = 'p', value_enum, global = true)]
     provider: Option<Provider>,
 
+    /// Browser executable to launch instead of Google Chrome (any Chromium-based
+    /// browser, e.g. ego lite, Brave, Edge, Chromium). Overrides the
+    /// ASK_BRIDGE_BROWSER_PATH environment variable and ~/.config/ask-bridge/config.json.
+    /// With the `config` subcommand, persists the value to config.json; an empty
+    /// value clears the configured browser path.
+    #[arg(long = "browser-path", value_name = "PATH", global = true)]
+    browser_path: Option<String>,
+
+    /// Browser profile directory. Overrides the ASK_BRIDGE_BROWSER_PROFILE_DIR
+    /// environment variable and ~/.config/ask-bridge/config.json. When a custom
+    /// browser is configured without a profile directory, a per-browser profile
+    /// under ~/.config/ask-bridge/<browser>-profile is used. With the `config`
+    /// subcommand, persists the value to config.json; an empty value clears it.
+    #[arg(long = "browser-profile-dir", value_name = "DIR", global = true)]
+    browser_profile_dir: Option<String>,
+
     /// Run Chrome in headless mode. Defaults to true.
     #[arg(long, require_equals = true, num_args = 0..=1, default_value = "true", default_missing_value = "true")]
     headless: bool,
@@ -738,6 +808,13 @@ struct Cli {
     /// Create a brand new provider session in a new tab while preserving existing tabs.
     #[arg(long, default_value_t = false)]
     new: bool,
+
+    /// Start a temporary chat that is not kept in the provider's normal chat
+    /// history (ChatGPT/Gemini "Temporary chat", Claude "Incognito chat").
+    /// Implies --new. ask-bridge verifies the provider is actually in
+    /// temporary mode before sending and aborts without sending otherwise.
+    #[arg(long, default_value_t = false, conflicts_with = "session")]
+    temporary: bool,
 
     /// Resume an existing conversation by provider session ID or full conversation URL.
     #[arg(
@@ -789,7 +866,7 @@ struct Cli {
     model: Option<String>,
 
     /// Select provider-specific reasoning separately from the model.
-    /// ChatGPT: auto, instant, medium, high. Gemini: extended. Claude and Grok: unsupported.
+    /// ChatGPT: auto, instant, medium, high, xhigh. Gemini: extended. Claude and Grok: unsupported.
     #[arg(long = "reasoning", value_name = "REASONING")]
     reasoning: Option<String>,
 }
@@ -815,7 +892,7 @@ enum Commands {
     Login,
     /// Close the managed Chrome browser instance
     Close,
-    /// Set or show the global default provider used when --provider is not specified.
+    /// Set or show global defaults (provider, browser path, browser profile directory).
     Config,
     /// Reinstall ask-bridge using the recommended README installation command
     Update,
@@ -831,6 +908,10 @@ enum Commands {
 #[serde(default)]
 struct AppConfig {
     provider: Option<String>,
+    #[serde(alias = "browserPath")]
+    browser_path: Option<String>,
+    #[serde(alias = "browserProfileDir")]
+    browser_profile_dir: Option<String>,
 }
 
 fn config_file_path() -> Result<PathBuf, String> {
@@ -873,6 +954,136 @@ fn load_configured_provider() -> Result<Option<Provider>, String> {
     })
 }
 
+/// Browser executable / profile overrides (issue #36). Resolution order,
+/// highest first: CLI flags (`--browser-path` / `--browser-profile-dir`),
+/// environment variables (`ASK_BRIDGE_BROWSER_PATH` /
+/// `ASK_BRIDGE_BROWSER_PROFILE_DIR`), config.json (`browserPath` /
+/// `browserProfileDir`), then Google Chrome auto-detection with the default
+/// `chrome-profile` directory.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct BrowserSettings {
+    browser_path: Option<String>,
+    profile_dir: Option<String>,
+}
+
+fn normalize_setting(value: Option<String>) -> Option<String> {
+    value.and_then(|v| {
+        let trimmed = v.trim().to_string();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        }
+    })
+}
+
+fn parse_browser_settings(content: &str) -> Result<BrowserSettings, String> {
+    let config: AppConfig =
+        serde_json::from_str(content).map_err(|e| format!("Failed to parse config.json: {}", e))?;
+
+    Ok(BrowserSettings {
+        browser_path: normalize_setting(config.browser_path),
+        profile_dir: normalize_setting(config.browser_profile_dir),
+    })
+}
+
+fn load_config_browser_settings() -> Result<BrowserSettings, String> {
+    let config_path = config_file_path()?;
+    if !config_path.exists() {
+        return Ok(BrowserSettings::default());
+    }
+
+    let content = std::fs::read_to_string(&config_path).map_err(|e| {
+        format!(
+            "Failed to read config file {}: {}",
+            config_path.to_string_lossy(),
+            e
+        )
+    })?;
+
+    parse_browser_settings(&content)
+}
+
+fn browser_settings_with_env(
+    cli_path: Option<&str>,
+    cli_profile_dir: Option<&str>,
+    env_path: Option<String>,
+    env_profile_dir: Option<String>,
+    configured: BrowserSettings,
+) -> BrowserSettings {
+    BrowserSettings {
+        browser_path: normalize_setting(cli_path.map(|v| v.to_string()))
+            .or_else(|| normalize_setting(env_path))
+            .or(configured.browser_path),
+        profile_dir: normalize_setting(cli_profile_dir.map(|v| v.to_string()))
+            .or_else(|| normalize_setting(env_profile_dir))
+            .or(configured.profile_dir),
+    }
+}
+
+fn resolve_browser_settings(
+    cli_path: Option<&str>,
+    cli_profile_dir: Option<&str>,
+) -> Result<BrowserSettings, String> {
+    let configured = load_config_browser_settings()?;
+    Ok(browser_settings_with_env(
+        cli_path,
+        cli_profile_dir,
+        std::env::var("ASK_BRIDGE_BROWSER_PATH").ok(),
+        std::env::var("ASK_BRIDGE_BROWSER_PROFILE_DIR").ok(),
+        configured,
+    ))
+}
+
+/// A configured browser path must exist: silently falling back to Google
+/// Chrome would run a different browser than the user configured (issue #36).
+fn validate_configured_browser_path(path: &str) -> Result<String, String> {
+    if std::path::Path::new(path).exists() {
+        Ok(path.to_string())
+    } else {
+        Err(format!(
+            "Configured browser path does not exist: {}. Fix ASK_BRIDGE_BROWSER_PATH / browserPath, or remove the setting to use Google Chrome auto-detection.",
+            path
+        ))
+    }
+}
+
+fn resolve_browser_path(settings: &BrowserSettings) -> Result<String, String> {
+    match &settings.browser_path {
+        Some(path) => validate_configured_browser_path(path),
+        None => find_chrome_path(),
+    }
+}
+
+/// Derives the per-browser profile name from a browser executable path, e.g.
+/// `/Applications/ego lite.app/Contents/MacOS/ego lite` -> `ego-lite`,
+/// `C:\Program Files\Brave\brave.exe` -> `brave`.
+fn browser_profile_stem(browser_path: &str) -> String {
+    let normalized = browser_path.replace('\\', "/");
+    let file_name = normalized
+        .rsplit('/')
+        .next()
+        .filter(|name| !name.is_empty())
+        .unwrap_or("browser");
+    let stem = file_name.split('.').next().unwrap_or(file_name);
+    let sanitized: String = stem
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = sanitized.trim_matches('-');
+    if trimmed.is_empty() {
+        "browser".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 fn effective_provider(
     cli_provider: Option<Provider>,
     configured_provider: Option<Provider>,
@@ -900,7 +1111,26 @@ fn resolve_provider(cli_provider: Option<Provider>) -> Result<Provider, String> 
     resolve_provider_with(cli_provider, load_configured_provider)
 }
 
-fn write_global_provider_config(provider: Provider) -> Result<(), String> {
+/// Merges `updates` into a config.json object: `Some(value)` sets the key,
+/// `None` removes it. Other existing keys are preserved, so setting the
+/// provider never discards browser settings and vice versa.
+fn merge_config_fields(
+    object: &mut serde_json::Map<String, serde_json::Value>,
+    updates: &[(&str, Option<serde_json::Value>)],
+) {
+    for (key, value) in updates {
+        match value {
+            Some(value) => {
+                object.insert(key.to_string(), value.clone());
+            }
+            None => {
+                object.remove(*key);
+            }
+        }
+    }
+}
+
+fn write_config_fields(updates: &[(&str, Option<serde_json::Value>)]) -> Result<PathBuf, String> {
     let config_path = config_file_path()?;
     if let Some(parent) = config_path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| {
@@ -912,9 +1142,31 @@ fn write_global_provider_config(provider: Provider) -> Result<(), String> {
         })?;
     }
 
-    let content =
-        serde_json::to_string_pretty(&serde_json::json!({"provider": provider.to_string()}))
-            .map_err(|e| format!("Failed to serialize provider config: {}", e))?;
+    let mut object = if config_path.exists() {
+        let content = std::fs::read_to_string(&config_path).map_err(|e| {
+            format!(
+                "Failed to read config file {}: {}",
+                config_path.to_string_lossy(),
+                e
+            )
+        })?;
+        if content.trim().is_empty() {
+            serde_json::Map::new()
+        } else {
+            serde_json::from_str::<serde_json::Value>(&content)
+                .map_err(|e| format!("Failed to parse config.json: {}", e))?
+                .as_object()
+                .cloned()
+                .ok_or_else(|| "Failed to parse config.json: expected a JSON object".to_string())?
+        }
+    } else {
+        serde_json::Map::new()
+    };
+
+    merge_config_fields(&mut object, updates);
+
+    let content = serde_json::to_string_pretty(&serde_json::Value::Object(object))
+        .map_err(|e| format!("Failed to serialize config: {}", e))?;
     std::fs::write(&config_path, format!("{}\n", content)).map_err(|e| {
         format!(
             "Failed to write config file {}: {}",
@@ -922,6 +1174,13 @@ fn write_global_provider_config(provider: Provider) -> Result<(), String> {
             e
         )
     })?;
+
+    Ok(config_path)
+}
+
+fn write_global_provider_config(provider: Provider) -> Result<(), String> {
+    let config_path =
+        write_config_fields(&[("provider", Some(serde_json::json!(provider.to_string())))])?;
 
     println!(
         "Set default provider to '{}' in {}",
@@ -932,36 +1191,130 @@ fn write_global_provider_config(provider: Provider) -> Result<(), String> {
     Ok(())
 }
 
-fn run_config_command(cli_provider: Option<Provider>) -> Result<(), String> {
-    match cli_provider {
-        Some(provider) => write_global_provider_config(provider),
-        None => {
-            let config_path = config_file_path()?;
-            let configured_provider = load_configured_provider()?;
-            match configured_provider {
-                Some(provider) => {
-                    println!("Current default provider: {}", provider);
-                }
-                None => {
-                    println!("No default provider configured.");
-                    println!("The effective provider is ChatGPT.");
-                }
-            }
-            if config_path.exists() {
-                println!("Config file: {}", config_path.to_string_lossy());
-            } else {
+fn run_config_command(
+    cli_provider: Option<Provider>,
+    browser_path_arg: Option<String>,
+    browser_profile_dir_arg: Option<String>,
+) -> Result<(), String> {
+    let mut changed = false;
+
+    if let Some(provider) = cli_provider {
+        write_global_provider_config(provider)?;
+        changed = true;
+    }
+
+    if let Some(raw_path) = browser_path_arg {
+        match normalize_setting(Some(raw_path)) {
+            Some(path) => {
+                // Fail fast instead of persisting a path that can never launch.
+                validate_configured_browser_path(&path)?;
+                let config_path =
+                    write_config_fields(&[("browserPath", Some(serde_json::json!(path)))])?;
                 println!(
-                    "Config file not created yet: {}",
+                    "Set browser path to '{}' in {}",
+                    path,
                     config_path.to_string_lossy()
                 );
             }
-            println!(
-                "Set default provider with: ask-bridge config --provider <chatgpt|gemini|claude|grok>"
-            );
-            println!("This is a one-time override example: ask-bridge --provider gemini <prompt>");
-            Ok(())
+            None => {
+                let config_path = write_config_fields(&[("browserPath", None)])?;
+                println!("Cleared browser path in {}", config_path.to_string_lossy());
+            }
+        }
+        changed = true;
+    }
+
+    if let Some(raw_dir) = browser_profile_dir_arg {
+        match normalize_setting(Some(raw_dir)) {
+            Some(dir) => {
+                let path = std::path::Path::new(&dir);
+                if path.exists() && !path.is_dir() {
+                    return Err(format!(
+                        "Browser profile directory is not a directory: {}",
+                        dir
+                    ));
+                }
+                let config_path =
+                    write_config_fields(&[("browserProfileDir", Some(serde_json::json!(dir)))])?;
+                println!(
+                    "Set browser profile directory to '{}' in {}",
+                    dir,
+                    config_path.to_string_lossy()
+                );
+            }
+            None => {
+                let config_path = write_config_fields(&[("browserProfileDir", None)])?;
+                println!(
+                    "Cleared browser profile directory in {}",
+                    config_path.to_string_lossy()
+                );
+            }
+        }
+        changed = true;
+    }
+
+    if changed {
+        return Ok(());
+    }
+
+    let config_path = config_file_path()?;
+    let configured_provider = load_configured_provider()?;
+    match configured_provider {
+        Some(provider) => {
+            println!("Current default provider: {}", provider);
+        }
+        None => {
+            println!("No default provider configured.");
+            println!("The effective provider is ChatGPT.");
         }
     }
+    let configured_browser = load_config_browser_settings()?;
+    match &configured_browser.browser_path {
+        Some(path) => println!("Configured browser path: {}", path),
+        None => println!("Browser path: Google Chrome (auto-detected)"),
+    }
+    match &configured_browser.profile_dir {
+        Some(dir) => println!("Configured browser profile directory: {}", dir),
+        None => match &configured_browser.browser_path {
+            Some(path) => println!(
+                "Browser profile directory: ~/.config/ask-bridge/{}-profile (per-browser default)",
+                browser_profile_stem(path)
+            ),
+            None => println!("Browser profile directory: ~/.config/ask-bridge/chrome-profile"),
+        },
+    }
+    if let Ok(value) = std::env::var("ASK_BRIDGE_BROWSER_PATH") {
+        if let Some(value) = normalize_setting(Some(value)) {
+            println!(
+                "Environment ASK_BRIDGE_BROWSER_PATH overrides the configured browser path: {}",
+                value
+            );
+        }
+    }
+    if let Ok(value) = std::env::var("ASK_BRIDGE_BROWSER_PROFILE_DIR") {
+        if let Some(value) = normalize_setting(Some(value)) {
+            println!(
+                "Environment ASK_BRIDGE_BROWSER_PROFILE_DIR overrides the configured profile directory: {}",
+                value
+            );
+        }
+    }
+    if config_path.exists() {
+        println!("Config file: {}", config_path.to_string_lossy());
+    } else {
+        println!(
+            "Config file not created yet: {}",
+            config_path.to_string_lossy()
+        );
+    }
+    println!(
+        "Set default provider with: ask-bridge config --provider <chatgpt|gemini|claude|grok>"
+    );
+    println!(
+        "Set browser with: ask-bridge config --browser-path <PATH> [--browser-profile-dir <DIR>]"
+    );
+    println!("This is a one-time override example: ask-bridge --provider gemini <prompt>");
+    Ok(())
 }
 
 fn run_update_command() -> Result<(), String> {
@@ -1281,14 +1634,60 @@ fn chrome_profile_path() -> Result<String, String> {
 /// it reliably.
 #[cfg(target_os = "linux")]
 fn wsl_windows_profile_path() -> Result<String, String> {
+    wsl_windows_profile_path_named("chrome-profile")
+}
+
+#[cfg(target_os = "linux")]
+fn wsl_windows_profile_path_named(profile_name: &str) -> Result<String, String> {
     let local_app_data = wsl_windows_local_app_data()?;
 
-    let win_profile = format!(r"{}\ask-bridge\chrome-profile", local_app_data);
+    let win_profile = format!(r"{}\ask-bridge\{}", local_app_data, profile_name);
     let mount_path = wslpath_to_linux(&win_profile)?;
     std::fs::create_dir_all(&mount_path)
         .map_err(|e| format!("Failed to create chrome profile directory: {}", e))?;
 
     Ok(win_profile)
+}
+
+/// Whether a configured browser path points at a Windows-host executable
+/// (relevant under WSL, where its profile must live on the Windows fs).
+fn is_windows_browser_path(browser_path: &str) -> bool {
+    let normalized = browser_path.replace('\\', "/").to_ascii_lowercase();
+    normalized.starts_with("/mnt/")
+        || normalized.ends_with(".exe")
+        || (normalized.len() > 2 && normalized.as_bytes()[1] == b':')
+}
+
+/// Resolves the profile directory for the effective browser settings:
+/// an explicit profile directory wins; a custom browser gets its own
+/// per-browser profile (`~/.config/ask-bridge/<browser>-profile`) so
+/// different Chromium builds never share one profile (issue #36); otherwise
+/// the historical default `chrome-profile` is used unchanged.
+fn effective_chrome_profile_path(settings: &BrowserSettings) -> Result<String, String> {
+    if let Some(dir) = &settings.profile_dir {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("Failed to create browser profile directory {}: {}", dir, e))?;
+        return Ok(dir.clone());
+    }
+
+    if let Some(browser_path) = &settings.browser_path {
+        let profile_name = format!("{}-profile", browser_profile_stem(browser_path));
+
+        #[cfg(target_os = "linux")]
+        {
+            if is_wsl() && is_windows_browser_path(browser_path) {
+                return wsl_windows_profile_path_named(&profile_name);
+            }
+        }
+
+        let mut profile_dir = home::home_dir().ok_or("Could not locate home directory")?;
+        profile_dir.push(format!(".config/ask-bridge/{}", profile_name));
+        std::fs::create_dir_all(&profile_dir)
+            .map_err(|e| format!("Failed to create chrome profile directory: {}", e))?;
+        return Ok(profile_dir.to_string_lossy().to_string());
+    }
+
+    chrome_profile_path()
 }
 
 /// Resolves the Windows `%LOCALAPPDATA%` directory from inside WSL as a native
@@ -1336,15 +1735,6 @@ fn wslpath_to_linux(win_path: &str) -> Result<PathBuf, String> {
         ));
     }
     Ok(PathBuf::from(translated))
-}
-
-/// Returns the `--user-data-dir` value to pass to Chrome. On WSL the Chrome we
-/// launch is the Windows-host executable, which cannot consume a Linux path
-/// (it would fail with exit code 21); `chrome_profile_path()` already returns a
-/// native Windows path under WSL. On non-WSL platforms this is identical to the
-/// native profile path.
-fn chrome_profile_launch_arg() -> Result<String, String> {
-    chrome_profile_path()
 }
 
 fn chrome_pid_path() -> Result<PathBuf, String> {
@@ -1804,12 +2194,37 @@ fn find_chrome_path() -> Result<String, String> {
     }
 }
 
-fn start_chrome_if_needed(headless: bool, verbose: bool) -> Result<(), String> {
-    let profile_path = chrome_profile_path()?;
-    // The Windows-host Chrome (used under WSL) consumes a UNC path, not the
-    // native Linux path. Use the launch arg for `--user-data-dir` and for any
-    // command-line identity matching (the recorded command line is in UNC form).
-    let launch_arg = chrome_profile_launch_arg()?;
+fn start_chrome_if_needed(
+    settings: &BrowserSettings,
+    headless: bool,
+    restart_background: bool,
+    verbose: bool,
+) -> Result<(), String> {
+    // A configured browser path that does not exist is a hard error, even if
+    // an instance is already running: never silently fall back to Chrome.
+    if let Some(path) = &settings.browser_path {
+        validate_configured_browser_path(path)?;
+    }
+    let profile_path = effective_chrome_profile_path(settings)?;
+    // The effective profile path is also the `--user-data-dir` launch value:
+    // under WSL both the default and per-browser profile resolvers already
+    // return native Windows paths, which the Windows-host browser requires
+    // (a Linux path would fail with exit code 21).
+    let launch_arg = profile_path.clone();
+
+    // A background instance keeps its window off-screen, so reusing it for
+    // `login` would leave the user with nothing to see. Restart it gracefully
+    // in visible mode instead.
+    if restart_background
+        && !headless
+        && debug_port_is_listening()
+        && is_debug_chrome_background(&launch_arg)
+    {
+        if verbose {
+            println!("Restarting background ask-bridge Chrome in visible mode...");
+        }
+        close_ask_chrome_on_debug_port(&launch_arg)?;
+    }
 
     if debug_port_is_listening() {
         // Under WSL, a listener visible to netstat.exe that cannot be reached
@@ -1888,7 +2303,7 @@ fn start_chrome_if_needed(headless: bool, verbose: bool) -> Result<(), String> {
         );
     }
 
-    let chrome_path = find_chrome_path()?;
+    let chrome_path = resolve_browser_path(settings)?;
     let _ = remove_chrome_pid_file();
 
     let mut cmd = Command::new(&chrome_path);
@@ -1916,7 +2331,7 @@ fn start_chrome_if_needed(headless: bool, verbose: bool) -> Result<(), String> {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
-        .map_err(|e| format!("Failed to start Google Chrome: {}", e))?;
+        .map_err(|e| format!("Failed to start browser ({}): {}", chrome_path, e))?;
 
     let child_pid = child.id();
 
@@ -3119,6 +3534,9 @@ fn validate_provider_feature_support(provider: Provider, cli: &Cli) -> Result<()
         if cli.image_output.is_some() {
             return Err("Grok generated image downloads are not supported yet".to_string());
         }
+        if cli.temporary {
+            return Err("Grok temporary chat is not supported yet".to_string());
+        }
     }
 
     Ok(())
@@ -3440,8 +3858,27 @@ mod tests {
     }
 
     #[test]
+    fn scans_text_only_response_after_image_wait_budget_is_exhausted() {
+        let mut attempts = 0;
+        let images = wait_for_images(Duration::ZERO, Duration::from_secs(1), |remaining| {
+            assert_eq!(remaining, Duration::ZERO);
+            attempts += 1;
+            Ok(ImageScanResult {
+                images: Vec::new(),
+                should_retry: false,
+            })
+        })
+        .expect("an exhausted image budget must not fail a completed text-only response");
+
+        assert!(images.is_empty());
+        assert_eq!(attempts, 1);
+    }
+
+    #[test]
     fn times_out_when_image_scan_stays_not_ready() {
+        let mut attempts = 0;
         let error = wait_for_images(Duration::ZERO, Duration::ZERO, |_| {
+            attempts += 1;
             Ok(ImageScanResult {
                 images: Vec::new(),
                 should_retry: true,
@@ -3450,6 +3887,57 @@ mod tests {
         .expect_err("a permanently pending image should time out");
 
         assert!(error.contains("generated images"));
+        assert_eq!(attempts, 1);
+    }
+
+    #[test]
+    fn fails_incomplete_chatgpt_image_response_after_progress_disappears() {
+        let mut state = ChatGptImageResponseState::default();
+        state.observe(&serde_json::json!({
+            "isNew": true,
+            "imageProgressMarkerPresent": true,
+            "imageProgress": 100,
+            "imageCandidateCount": 0,
+        }));
+        state.observe(&serde_json::json!({
+            "isNew": true,
+            "imageProgressMarkerPresent": false,
+            "imageCandidateCount": 0,
+        }));
+
+        assert!(state.ensure_completed(false).is_err());
+        assert!(state.ensure_completed(true).is_ok());
+    }
+
+    #[test]
+    fn fails_incomplete_chatgpt_image_response_without_a_percentage() {
+        let mut state = ChatGptImageResponseState::default();
+        state.observe(&serde_json::json!({
+            "isNew": true,
+            "imageProgressMarkerPresent": false,
+            "imageCandidateCount": 1,
+        }));
+
+        assert!(state.ensure_completed(false).is_err());
+    }
+
+    #[test]
+    fn preserves_text_only_and_old_response_timeout_behavior() {
+        let mut state = ChatGptImageResponseState::default();
+        assert!(state.ensure_completed(false).is_ok());
+        state.observe(&serde_json::json!({
+            "isNew": false,
+            "imageProgressMarkerPresent": true,
+            "imageCandidateCount": 1,
+        }));
+        state.observe(&serde_json::json!({
+            "isNew": true,
+            "imageProgressMarkerPresent": false,
+            "imageCandidateCount": 0,
+        }));
+
+        assert!(state.ensure_completed(false).is_ok());
+        assert!(state.ensure_completed(true).is_ok());
     }
 
     #[test]
@@ -3573,6 +4061,235 @@ mod tests {
     fn rejects_invalid_provider_in_config_json() {
         let err = parse_configured_provider(r#"{"provider":"copilot"}"#).unwrap_err();
         assert!(err.contains("Invalid provider"));
+    }
+
+    #[test]
+    fn parses_browser_settings_from_config_json() {
+        let settings = parse_browser_settings(
+            r#"{"browserPath":"/Applications/ego lite.app/Contents/MacOS/ego lite","browserProfileDir":"/tmp/ego-profile"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            settings.browser_path.as_deref(),
+            Some("/Applications/ego lite.app/Contents/MacOS/ego lite")
+        );
+        assert_eq!(settings.profile_dir.as_deref(), Some("/tmp/ego-profile"));
+
+        // snake_case keys are accepted too, and blank values mean "unset".
+        let settings =
+            parse_browser_settings(r#"{"browser_path":"  ","browser_profile_dir":""}"#).unwrap();
+        assert_eq!(settings, BrowserSettings::default());
+
+        assert_eq!(
+            parse_browser_settings(r#"{"provider":"gemini"}"#).unwrap(),
+            BrowserSettings::default()
+        );
+        assert!(parse_browser_settings("not json").is_err());
+    }
+
+    #[test]
+    fn browser_settings_precedence_is_cli_then_env_then_config() {
+        let configured = BrowserSettings {
+            browser_path: Some("/config/chrome".to_string()),
+            profile_dir: Some("/config/profile".to_string()),
+        };
+
+        let resolved = browser_settings_with_env(
+            None,
+            None,
+            Some("/env/brave".to_string()),
+            None,
+            configured.clone(),
+        );
+        assert_eq!(resolved.browser_path.as_deref(), Some("/env/brave"));
+        assert_eq!(resolved.profile_dir.as_deref(), Some("/config/profile"));
+
+        let resolved = browser_settings_with_env(
+            Some("/cli/edge"),
+            Some("/cli/profile"),
+            Some("/env/brave".to_string()),
+            Some("/env/profile".to_string()),
+            configured.clone(),
+        );
+        assert_eq!(resolved.browser_path.as_deref(), Some("/cli/edge"));
+        assert_eq!(resolved.profile_dir.as_deref(), Some("/cli/profile"));
+
+        let resolved = browser_settings_with_env(None, None, None, None, configured);
+        assert_eq!(resolved.browser_path.as_deref(), Some("/config/chrome"));
+    }
+
+    #[test]
+    fn parses_browser_path_as_global_argument() {
+        let cli = Cli::try_parse_from([
+            "ask-bridge",
+            "config",
+            "--browser-path",
+            "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+        ])
+        .unwrap();
+        assert!(matches!(cli.command, Some(Commands::Config)));
+        assert_eq!(
+            cli.browser_path.as_deref(),
+            Some("/Applications/Brave Browser.app/Contents/MacOS/Brave Browser")
+        );
+
+        let cli = Cli::try_parse_from([
+            "ask-bridge",
+            "--browser-path",
+            "/usr/bin/chromium",
+            "--browser-profile-dir",
+            "/tmp/chromium-profile",
+            "hello",
+        ])
+        .unwrap();
+        assert_eq!(cli.browser_path.as_deref(), Some("/usr/bin/chromium"));
+        assert_eq!(
+            cli.browser_profile_dir.as_deref(),
+            Some("/tmp/chromium-profile")
+        );
+    }
+
+    #[test]
+    fn parses_temporary_flag_and_conflicts_with_session() {
+        let cli = Cli::try_parse_from(["ask-bridge", "--temporary", "hello"]).unwrap();
+        assert!(cli.temporary);
+
+        // --temporary already implies --new, so combining them is allowed.
+        let cli = Cli::try_parse_from(["ask-bridge", "--temporary", "--new", "hello"]).unwrap();
+        assert!(cli.temporary && cli.new);
+
+        // Resuming an existing (recorded) conversation contradicts a
+        // temporary chat, in every session argument form.
+        assert!(
+            Cli::try_parse_from(["ask-bridge", "--temporary", "--session", "abc", "hello"])
+                .is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["ask-bridge", "--temporary", "--session-id", "abc", "hello"])
+                .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "ask-bridge",
+                "--temporary",
+                "--session-url",
+                "https://chatgpt.com/c/abc",
+                "hello"
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn temporary_chat_urls_and_mode_names() {
+        assert_eq!(
+            Provider::ChatGpt.temporary_start_url(),
+            "https://chatgpt.com/?temporary-chat=true"
+        );
+        assert_eq!(
+            Provider::Gemini.temporary_start_url(),
+            "https://gemini.google.com/app"
+        );
+        assert_eq!(
+            Provider::Claude.temporary_start_url(),
+            "https://claude.ai/new"
+        );
+        assert_eq!(Provider::ChatGpt.temporary_mode_name(), "Temporary chat");
+        assert_eq!(Provider::Gemini.temporary_mode_name(), "Temporary chat");
+        assert_eq!(Provider::Claude.temporary_mode_name(), "Incognito chat");
+    }
+
+    #[test]
+    fn temporary_chat_script_embeds_helper_and_provider() {
+        let script = temporary_chat_script(Provider::Claude, "inspectTemporaryChat");
+        assert!(script.contains("AskBridgeTemporaryChat"));
+        assert!(script.contains("inspectTemporaryChat(\"claude\", document)"));
+    }
+
+    #[test]
+    fn configured_browser_path_must_exist() {
+        let existing = std::env::current_exe().unwrap();
+        let existing = existing.to_string_lossy().to_string();
+        assert_eq!(
+            validate_configured_browser_path(&existing).unwrap(),
+            existing
+        );
+        assert_eq!(
+            resolve_browser_path(&BrowserSettings {
+                browser_path: Some(existing.clone()),
+                profile_dir: None,
+            })
+            .unwrap(),
+            existing
+        );
+
+        let err = validate_configured_browser_path("/definitely/not/a/browser-ask-bridge-test")
+            .unwrap_err();
+        assert!(err.contains("does not exist"));
+        assert!(err.contains("/definitely/not/a/browser-ask-bridge-test"));
+    }
+
+    #[test]
+    fn derives_per_browser_profile_stem() {
+        assert_eq!(
+            browser_profile_stem("/Applications/ego lite.app/Contents/MacOS/ego lite"),
+            "ego-lite"
+        );
+        assert_eq!(
+            browser_profile_stem(r"C:\Program Files\BraveSoftware\Brave-Browser\brave.exe"),
+            "brave"
+        );
+        assert_eq!(
+            browser_profile_stem("/usr/bin/google-chrome-stable"),
+            "google-chrome-stable"
+        );
+        assert_eq!(browser_profile_stem(""), "browser");
+    }
+
+    #[test]
+    fn effective_profile_prefers_explicit_dir_then_per_browser_dir() {
+        let base = make_test_dir("browser_profile");
+        let explicit = base.join("explicit");
+        let settings = BrowserSettings {
+            browser_path: Some("/any/browser".to_string()),
+            profile_dir: Some(explicit.to_string_lossy().to_string()),
+        };
+        let resolved = effective_chrome_profile_path(&settings).unwrap();
+        assert_eq!(resolved, explicit.to_string_lossy().to_string());
+        assert!(explicit.is_dir());
+
+        // A custom browser without an explicit dir gets a per-browser profile
+        // under the real config home; only the name shape is asserted here.
+        let settings = BrowserSettings {
+            browser_path: Some("/Applications/ego lite.app/Contents/MacOS/ego lite".to_string()),
+            profile_dir: None,
+        };
+        let resolved = effective_chrome_profile_path(&settings).unwrap();
+        assert!(
+            resolved.ends_with(".config/ask-bridge/ego-lite-profile")
+                || resolved.ends_with(r"ask-bridge\ego-lite-profile"),
+            "unexpected per-browser profile: {}",
+            resolved
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn merging_config_fields_preserves_other_keys() {
+        let mut object: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(r#"{"provider":"gemini","browserPath":"/x/brave"}"#).unwrap();
+        merge_config_fields(
+            &mut object,
+            &[("browserProfileDir", Some(serde_json::json!("/p")))],
+        );
+        assert_eq!(object["provider"], serde_json::json!("gemini"));
+        assert_eq!(object["browserPath"], serde_json::json!("/x/brave"));
+        assert_eq!(object["browserProfileDir"], serde_json::json!("/p"));
+
+        merge_config_fields(&mut object, &[("browserPath", None)]);
+        assert!(!object.contains_key("browserPath"));
+        assert_eq!(object["provider"], serde_json::json!("gemini"));
     }
 
     #[test]
@@ -3878,6 +4595,11 @@ mod tests {
         ])
         .unwrap();
         assert!(validate_provider_feature_support(Provider::Grok, &image_output_cli).is_err());
+
+        let temporary_cli =
+            Cli::try_parse_from(["ask-bridge", "--provider", "grok", "--temporary", "hello"])
+                .unwrap();
+        assert!(validate_provider_feature_support(Provider::Grok, &temporary_cli).is_err());
     }
 
     #[test]
@@ -3952,6 +4674,145 @@ mod tests {
     }
 
     #[test]
+    fn chatgpt_selectors_cover_redesigned_composer_and_turns() {
+        let composers: Vec<String> =
+            serde_json::from_str(Provider::ChatGpt.composer_selectors_json()).unwrap();
+        assert_eq!(
+            composers.first().map(String::as_str),
+            Some(r#"[data-composer-markdown][contenteditable="true"]"#)
+        );
+        assert!(composers.contains(&"#prompt-textarea".to_string()));
+
+        let send: Vec<String> =
+            serde_json::from_str(Provider::ChatGpt.send_button_selectors_json()).unwrap();
+        assert!(send.contains(&r#"form[data-chatgpt-composer] button[type="submit"]"#.to_string()));
+        let stop: Vec<String> =
+            serde_json::from_str(Provider::ChatGpt.stop_button_selectors_json()).unwrap();
+        assert!(stop.contains(&r#"button[aria-label*="停止"]"#.to_string()));
+
+        for selector in [
+            Provider::ChatGpt.assistant_selector(),
+            Provider::ChatGpt.latest_response_selector(),
+        ] {
+            assert!(selector.contains(r#"[data-message-author-role="assistant"]"#));
+            assert!(selector.contains(r#"[data-content-search-unit-key$=":assistant"]"#));
+            // Image-only replies have no assistant unit key, only the gallery.
+            assert!(selector.contains(
+                r#"[data-chatgpt-search-message-ids]:has([data-testid="generated-image-gallery"])"#
+            ));
+        }
+        assert_eq!(
+            Provider::ChatGpt.response_content_selector(),
+            r#"[data-markdown-text-style="assistant-message"]"#
+        );
+    }
+
+    #[test]
+    fn chatgpt_ready_check_accepts_composer_or_login_page() {
+        let script = Provider::ChatGpt.ready_check_js();
+        assert!(script.contains(r#"[data-composer-markdown][contenteditable="true"]"#));
+        assert!(script.contains("prompt-textarea"));
+        assert!(script.contains(r#"[data-testid="login-form"]"#));
+        assert!(script.contains(r"/\/(auth|login|signup)(\/|$)/i"));
+        assert!(script.contains("hasAuthButton"));
+        assert!(script.contains("免費註冊"));
+    }
+
+    #[test]
+    fn chatgpt_login_signals_recognize_redesigned_composer_and_profile_menu() {
+        let script = Provider::ChatGpt.login_signals_js();
+        assert!(script.contains(r#"[data-composer-markdown][contenteditable="true"]"#));
+        assert!(script.contains(r#"button[aria-label*="個人檔案"]"#));
+    }
+
+    #[test]
+    fn chatgpt_chat_mode_script_targets_chat_composer() {
+        let script = chatgpt_chat_mode_script();
+        assert!(script.contains("form[data-chatgpt-composer]"));
+        assert!(script.contains(":scope > button[aria-pressed]"));
+        assert!(script.contains("chat|對話|对话"));
+        assert!(script.contains("buttons[0]"));
+    }
+
+    fn code_block(lang: &str, code: &str) -> CodeBlockSource {
+        CodeBlockSource {
+            lang: lang.to_string(),
+            code: code.to_string(),
+        }
+    }
+
+    #[test]
+    fn repairs_collapsed_chatgpt_code_blocks_from_editor_state() {
+        let copied =
+            "### 範例\n\n```\ncity = \"台北\"message = f\"歡迎\"print(message)\n```\n\n結尾";
+        let repaired = repair_markdown_code_blocks(
+            copied,
+            &[code_block(
+                "python",
+                "city = \"台北\"\nmessage = f\"歡迎\"\nprint(message)",
+            )],
+        );
+        assert_eq!(
+            repaired,
+            "### 範例\n\n```python\ncity = \"台北\"\nmessage = f\"歡迎\"\nprint(message)\n```\n\n結尾"
+        );
+    }
+
+    #[test]
+    fn repairs_multiple_code_blocks_in_order_and_keeps_existing_info() {
+        let copied = "a\n```\nx\n```\nb\n```js\ny\n```\nc";
+        let repaired = repair_markdown_code_blocks(
+            copied,
+            &[
+                code_block("rust", "fn main() {}"),
+                code_block("", "let y = 1;"),
+            ],
+        );
+        assert_eq!(
+            repaired,
+            "a\n```rust\nfn main() {}\n```\nb\n```js\nlet y = 1;\n```\nc"
+        );
+    }
+
+    #[test]
+    fn repairs_indented_code_blocks_inside_lists() {
+        let copied = "* step\n  ```\n  a b\n  ```";
+        let repaired = repair_markdown_code_blocks(copied, &[code_block("sh", "a\nb")]);
+        assert_eq!(repaired, "* step\n  ```sh\n  a\n  b\n  ```");
+    }
+
+    #[test]
+    fn lengthens_repaired_fence_when_code_contains_backticks() {
+        let copied = "```\nold\n```";
+        let repaired =
+            repair_markdown_code_blocks(copied, &[code_block("md", "```rust\nfn x() {}\n```")]);
+        assert_eq!(repaired, "````md\n```rust\nfn x() {}\n```\n````");
+    }
+
+    #[test]
+    fn keeps_markdown_when_code_blocks_cannot_be_paired() {
+        let copied = "```\na\n```\n\n```\nb\n```";
+        assert_eq!(
+            repair_markdown_code_blocks(copied, &[code_block("rust", "x")]),
+            copied
+        );
+        assert_eq!(repair_markdown_code_blocks("no code", &[]), "no code");
+
+        let unterminated = "```\na";
+        assert_eq!(
+            repair_markdown_code_blocks(unterminated, &[code_block("rust", "x")]),
+            unterminated
+        );
+    }
+
+    #[test]
+    fn read_code_block_helper_supports_codemirror_and_background_rendering() {
+        assert!(READ_CODE_BLOCK_JS.contains("editor.cmTile && editor.cmTile.view"));
+        assert!(READ_CODE_BLOCK_JS.contains(".cm-line"));
+        assert!(READ_CODE_BLOCK_JS.contains(r#"[data-markdown-copy="exclude"]"#));
+    }
+
+    #[test]
     fn resolves_chatgpt_reasoning_aliases() {
         for (value, expected) in [
             ("auto", ReasoningRequest::ChatGptAuto),
@@ -3964,6 +4825,9 @@ mod tests {
             ("中等", ReasoningRequest::ChatGptMedium),
             ("high", ReasoningRequest::ChatGptHigh),
             ("高", ReasoningRequest::ChatGptHigh),
+            ("xhigh", ReasoningRequest::ChatGptExtraHigh),
+            ("Extra High", ReasoningRequest::ChatGptExtraHigh),
+            ("極高", ReasoningRequest::ChatGptExtraHigh),
         ] {
             let plan = resolve_selection_plan(Provider::ChatGpt, None, Some(value)).unwrap();
             assert_eq!(plan.reasoning, Some(expected), "unexpected alias {value}");
@@ -3999,7 +4863,7 @@ mod tests {
     fn rejects_unsupported_or_ambiguous_reasoning_values() {
         let unsupported =
             resolve_selection_plan(Provider::ChatGpt, None, Some("ultra")).unwrap_err();
-        assert!(unsupported.contains("auto, instant, medium, high"));
+        assert!(unsupported.contains("auto, instant, medium, high, xhigh"));
 
         let ambiguous =
             resolve_selection_plan(Provider::ChatGpt, Some("高"), Some("high")).unwrap_err();
@@ -4828,12 +5692,13 @@ fn click_latest_copy_button(config_path: &str, provider: Provider) -> Result<(),
                 const isCopyButton = (el) => {
                     const label = labelOf(el);
                     return /copy|複製|复制|コピー|복사/i.test(label)
-                        && !/prompt|提示詞|提示词|入力|table|表格/i.test(label);
+                        && !/prompt|提示詞|提示词|入力|table|表格|image|圖像|图像|圖片|图片/i.test(label);
                 };
                 const copyButtonScore = (el) => {
                     const label = labelOf(el);
                     if (!isCopyButton(el) || !isVisible(el)) return -1;
-                    if (el.closest('pre, code, [class*="code"], [data-testid*="code"]')) return -1;
+                    if (el.closest('pre, code, [class*="code"], [data-testid*="code"], [data-code-block]')) return -1;
+                    if (el.closest('[data-message-author-role="user"], [data-content-search-unit-key$=":user"], [data-user-message-bubble]')) return -1;
                     if (/copy-turn-action-button/i.test(label)) return 100;
                     if (/response|回應|回答|reply/i.test(label)) return 90;
                     if (el.closest('model-response, response-container, [data-message-author-role="assistant"], .agent-turn, [data-is-streaming], .font-claude-response')) return 50;
@@ -4867,6 +5732,8 @@ fn click_latest_copy_button(config_path: &str, provider: Provider) -> Result<(),
                     latest.closest('article'),
                     latest.closest('[data-testid^="conversation-turn"]'),
                     latest.parentElement,
+                    latest.closest('[data-talvt-turn-state]'),
+                    latest.closest('[data-content-search-turn-key]'),
                     latest.parentElement?.parentElement
                 ].filter(Boolean);
 
@@ -5045,9 +5912,165 @@ fn open_url_tab(
 
 fn copy_latest_markdown(config_path: &str, provider: Provider) -> Result<String, String> {
     match copy_latest_markdown_via_clipboard(config_path, provider) {
+        Ok(content) if provider == Provider::ChatGpt => {
+            // ChatGPT's copy button joins CodeMirror lines without newlines and
+            // drops the language, so restore code blocks from the editor state.
+            match read_latest_code_blocks(config_path, provider) {
+                Ok(blocks) => Ok(repair_markdown_code_blocks(&content, &blocks)),
+                Err(_) => Ok(content),
+            }
+        }
         Ok(content) => Ok(content),
         Err(_) => scrape_latest_markdown_from_dom(config_path, provider),
     }
+}
+
+/// Page-side helper that returns `{ lang, code }` for a ChatGPT
+/// `[data-code-block]` element. CodeMirror only renders visible lines, so the
+/// editor document is preferred over the rendered `.cm-line` elements.
+const READ_CODE_BLOCK_JS: &str = r#"const readCodeBlock = (node) => {
+            const editor = node.querySelector('.cm-content, [data-language]');
+            // Background tabs may skip CodeMirror; the header still shows the language.
+            const header = node.querySelector('[data-markdown-copy="exclude"]');
+            const headerLang = header
+                ? ((header.innerText || header.textContent || '').split('\n').map((line) => line.trim()).find(Boolean) || '')
+                : '';
+            const lang = ((editor && editor.getAttribute('data-language')) || headerLang).toLowerCase();
+            const view = editor ? ((editor.cmTile && editor.cmTile.view) || (editor.cmView && editor.cmView.view)) : null;
+            let code = '';
+            try {
+                code = view ? view.state.doc.toString() : '';
+            } catch (e) {}
+            if (!code && editor) {
+                const lines = Array.from(editor.querySelectorAll('.cm-line'));
+                code = lines.length > 0
+                    ? lines.map((line) => line.textContent).join('\n')
+                    : (editor.innerText || editor.textContent || '');
+            }
+            if (!code) {
+                const codeEl = node.querySelector('pre, code');
+                code = codeEl ? codeEl.textContent : (node.innerText || node.textContent || '');
+            }
+            return { lang, code: code.replace(/\n+$/, '') };
+        };"#;
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+struct CodeBlockSource {
+    lang: String,
+    code: String,
+}
+
+fn read_latest_code_blocks(
+    config_path: &str,
+    provider: Provider,
+) -> Result<Vec<CodeBlockSource>, String> {
+    let latest_selector = serde_json::to_string(provider.latest_response_selector())
+        .map_err(|e| format!("Failed to serialize response selector: {}", e))?;
+    let js = r#"() => {
+        __READ_CODE_BLOCK__
+        const messages = Array.from(document.querySelectorAll(__LATEST_SELECTOR__))
+            .filter((el) => ((el.innerText || el.textContent || '').trim().length > 0));
+        const latest = messages[messages.length - 1];
+        if (!latest) return [];
+        return Array.from(latest.querySelectorAll('[data-code-block]')).map(readCodeBlock);
+    }"#
+    .replace("__READ_CODE_BLOCK__", READ_CODE_BLOCK_JS)
+    .replace("__LATEST_SELECTOR__", &latest_selector);
+
+    let res = call_mcp_tool(
+        config_path,
+        "evaluate_script",
+        serde_json::json!({ "function": js }),
+    )?;
+    let parsed = parse_script_result(&res)?;
+    serde_json::from_value(parsed).map_err(|e| format!("Failed to parse code blocks: {}", e))
+}
+
+/// Returns `(fence_char, fence_len)` when `line` opens or closes a Markdown
+/// fenced code block.
+fn markdown_fence(line: &str) -> Option<(char, usize)> {
+    let fence_char = line.chars().next().filter(|c| *c == '`' || *c == '~')?;
+    let fence_len = line.chars().take_while(|c| *c == fence_char).count();
+    (fence_len >= 3).then_some((fence_char, fence_len))
+}
+
+/// Replaces the body of every fenced code block in `markdown` with the matching
+/// entry of `blocks` (in document order). The Markdown is returned unchanged
+/// when the number of fenced blocks differs, because the pairing would be
+/// ambiguous.
+fn repair_markdown_code_blocks(markdown: &str, blocks: &[CodeBlockSource]) -> String {
+    struct Fence {
+        open: usize,
+        close: usize,
+        indent: String,
+        info: String,
+    }
+
+    let lines: Vec<&str> = markdown.split('\n').collect();
+    let mut fences = Vec::new();
+    let mut index = 0;
+    while index < lines.len() {
+        let trimmed = lines[index].trim_start();
+        if let Some((fence_char, fence_len)) = markdown_fence(trimmed) {
+            let close = (index + 1..lines.len()).find(|&candidate| {
+                let candidate = lines[candidate].trim();
+                markdown_fence(candidate).is_some_and(|(c, len)| {
+                    c == fence_char && len >= fence_len && candidate.chars().all(|ch| ch == c)
+                })
+            });
+            let Some(close) = close else { break };
+            fences.push(Fence {
+                open: index,
+                close,
+                indent: lines[index][..lines[index].len() - trimmed.len()].to_string(),
+                info: trimmed[fence_len * fence_char.len_utf8()..]
+                    .trim()
+                    .to_string(),
+            });
+            index = close + 1;
+            continue;
+        }
+        index += 1;
+    }
+
+    if fences.is_empty() || fences.len() != blocks.len() {
+        return markdown.to_string();
+    }
+
+    let mut output: Vec<String> = Vec::with_capacity(lines.len());
+    let mut cursor = 0;
+    for (fence, block) in fences.iter().zip(blocks) {
+        output.extend(
+            lines[cursor..fence.open]
+                .iter()
+                .map(|line| line.to_string()),
+        );
+
+        let longest_backtick_run = block
+            .code
+            .split(|c| c != '`')
+            .map(str::len)
+            .max()
+            .unwrap_or(0);
+        let fence_marker = "`".repeat(longest_backtick_run.max(2) + 1);
+        let info = if fence.info.is_empty() {
+            block.lang.as_str()
+        } else {
+            fence.info.as_str()
+        };
+
+        output.push(format!("{}{}{}", fence.indent, fence_marker, info));
+        output.extend(
+            block
+                .code
+                .split('\n')
+                .map(|line| format!("{}{}", fence.indent, line)),
+        );
+        output.push(format!("{}{}", fence.indent, fence_marker));
+        cursor = fence.close + 1;
+    }
+    output.extend(lines[cursor..].iter().map(|line| line.to_string()));
+    output.join("\n")
 }
 
 fn copy_latest_markdown_via_clipboard(
@@ -5130,7 +6153,8 @@ fn scrape_latest_markdown_from_dom(
         const latest = messages[messages.length - 1];
         if (!latest) return 'No assistant message found';
         const turn = contentSelector ? (latest.querySelector(contentSelector) || latest) : latest;
-        
+        __READ_CODE_BLOCK__
+
         const elementToMarkdown = (element) => {
             let markdown = '';
             const processedSrcs = new Set();
@@ -5146,7 +6170,15 @@ fn scrape_latest_markdown_from_dom(
                 const classText = Array.from(node.classList || []).join(' ');
                 if (node.classList.contains('sr-only') ||
                     /screen-reader|visually-hidden|cdk-visually-hidden/.test(classText) ||
-                    tag === 'button' || tag === 'style' || tag === 'script') {
+                    tag === 'button' || tag === 'style' || tag === 'script' ||
+                    node.getAttribute('data-markdown-copy') === 'exclude') {
+                    return;
+                }
+
+                // ChatGPT code blocks render as CodeMirror editors.
+                if (node.hasAttribute('data-code-block')) {
+                    const block = readCodeBlock(node);
+                    markdown += '\n```' + block.lang + '\n' + block.code + '\n```\n';
                     return;
                 }
 
@@ -5232,6 +6264,7 @@ fn scrape_latest_markdown_from_dom(
         
         return elementToMarkdown(turn);
     }"#
+    .replace("__READ_CODE_BLOCK__", READ_CODE_BLOCK_JS)
     .replace("__LATEST_SELECTOR__", &latest_selector)
     .replace("__CONTENT_SELECTOR__", &content_selector);
 
@@ -5265,6 +6298,26 @@ struct ImageScanResult {
     should_retry: bool,
 }
 
+#[derive(Default)]
+struct ChatGptImageResponseState {
+    seen: bool,
+}
+
+impl ChatGptImageResponseState {
+    fn observe(&mut self, response: &Value) {
+        self.seen |= response["isNew"].as_bool() == Some(true)
+            && (response["imageProgressMarkerPresent"].as_bool() == Some(true)
+                || response["imageCandidateCount"].as_u64().unwrap_or(0) > 0);
+    }
+
+    fn ensure_completed(&self, finished: bool) -> Result<(), String> {
+        if self.seen && !finished {
+            return Err("Timed out waiting for ChatGPT image generation to complete".to_string());
+        }
+        Ok(())
+    }
+}
+
 const IMAGE_SCAN_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 const IMAGE_SCAN_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const IMAGE_SCAN_MAX_WAIT: Duration = Duration::from_secs(15);
@@ -5280,6 +6333,8 @@ where
     let started_at = Instant::now();
 
     loop {
+        // Always inspect once, even if copying the final response used the
+        // remaining budget: a text-only response has no image to wait for.
         let remaining = timeout.saturating_sub(started_at.elapsed());
         let result = scan(remaining)?;
         if !result.images.is_empty() || !result.should_retry {
@@ -5295,43 +6350,89 @@ where
     }
 }
 
-fn build_image_scan_script(latest_selector: &str, image_wait_timeout: Duration) -> String {
+fn build_image_scan_script(
+    latest_selector: &str,
+    assistant_selector: &str,
+    initial_assistant_count: Option<usize>,
+    stop_selectors: &str,
+    image_wait_timeout: Duration,
+    chatgpt_progress: bool,
+) -> String {
     let image_wait_timeout_ms = image_wait_timeout.as_millis().min(10_000);
-    r#"() => {
+    let initial_assistant_count = initial_assistant_count
+        .map(|count| count.to_string())
+        .unwrap_or_else(|| "null".to_string());
+    let image_progress_helper = include_str!("image-progress.cjs");
+    r###"() => {
                 const imageScanDeadline = performance.now() + __IMAGE_WAIT_TIMEOUT_MS__;
                 window.__downloaded_images_status = "pending";
                 window.__downloaded_images = null;
                 (async () => {
                     try {
-                        const messages = document.querySelectorAll(__LATEST_SELECTOR__);
-                        const latestMessage = messages[messages.length - 1];
+                        __IMAGE_PROGRESS_HELPER__
+                        const progressOptions = {
+                            assistantSelector: __ASSISTANT_SELECTOR__,
+                            latestSelector: __LATEST_SELECTOR__,
+                            initialAssistantCount: __INITIAL_ASSISTANT_COUNT__
+                        };
+                        const progress = __CHATGPT_PROGRESS__
+                            ? globalThis.AskBridgeImageProgress.inspectActiveImageProgress(progressOptions)
+                            : {
+                                hasTurn: true,
+                                isNew: true,
+                                markerPresent: false,
+                                progress: null,
+                                progressState: 'none',
+                                candidateCount: 0,
+                                readyCount: 0,
+                                allReady: false,
+                                hasImageHint: false
+                            };
+                        const latestMessage = __CHATGPT_PROGRESS__
+                            ? globalThis.AskBridgeImageProgress.findActiveTurn(progressOptions)
+                            : (() => {
+                                const messages = document.querySelectorAll(__LATEST_SELECTOR__);
+                                return messages[messages.length - 1];
+                            })();
                         if (!latestMessage) {
                             window.__downloaded_images = { images: [], shouldRetry: false };
                             window.__downloaded_images_status = "success";
                             return;
                         }
 
-                        const imgs = Array.from(latestMessage.querySelectorAll('img'));
                         const responseText = (latestMessage.innerText || latestMessage.textContent || '').trim();
-                        const pendingImageMarker = latestMessage.querySelector(
-                            '[aria-busy="true"], [data-is-streaming="true"], [data-testid*="image"], [data-testid*="generat"], [class*="image"], [class*="generat"]'
-                        );
-                        const hasImageHint = imgs.length > 0 ||
+                        const candidateImgs = globalThis.AskBridgeImageProgress.collectImageCandidates(latestMessage);
+                        // The retry hint must come from the *filtered* candidates,
+                        // not from every <img> in the reply: citation favicons and
+                        // source cards are <img> elements too, and counting them
+                        // made text replies scan until the whole timeout (issue #35).
+                        // Generic [class*="image"] markers are likewise excluded:
+                        // citation cards and toolbars match them without any
+                        // generated image being present. Real generation signals
+                        // remain covered: filtered candidates, ChatGPT's
+                        // image-gen hint selectors / progress marker, and an
+                        // empty response text (image-only replies).
+                        const hasImageHint = candidateImgs.length > 0 ||
                             responseText.length === 0 ||
-                            Boolean(pendingImageMarker);
-                        const seenSrcs = new Set();
-                        const candidateImgs = imgs.filter(img => {
-                            const src = img.src || '';
-                            if (src.includes('avatar') || src.includes('profile')) return false;
-                            const width = img.naturalWidth || img.width || 0;
-                            const height = img.naturalHeight || img.height || 0;
-                            if (width > 0 && width < 100) return false;
-                            if (height > 0 && height < 100) return false;
-                            if (!src.startsWith('http') && !src.startsWith('blob:') && !src.startsWith('data:image/')) return false;
-                            if (seenSrcs.has(src)) return false;
-                            seenSrcs.add(src);
-                            return true;
-                        });
+                            (__CHATGPT_PROGRESS__
+                                ? progress.hasImageHint || progress.markerPresent
+                                : false);
+                        const stopSelectors = __STOP_SELECTORS__;
+                        const isVisible = (el) => {
+                            if (!el || el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+                            const style = window.getComputedStyle(el);
+                            if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+                            const rect = el.getBoundingClientRect();
+                            return rect.width > 0 && rect.height > 0;
+                        };
+                        const stopButton = stopSelectors
+                            .map((selector) => document.querySelector(selector))
+                            .find(isVisible);
+                        const generationActive = __CHATGPT_PROGRESS__ && Boolean(stopButton);
+                        const progressPending = __CHATGPT_PROGRESS__ && progress.markerPresent &&
+                            (progress.progress == null || progress.progress < 100);
+                        const progressAt100 = __CHATGPT_PROGRESS__ &&
+                            progress.markerPresent && progress.progress === 100;
 
                         const imagesData = [];
                         const waitForImage = (img) => new Promise((resolve) => {
@@ -5351,54 +6452,81 @@ fn build_image_scan_script(latest_selector: &str, image_wait_timeout: Duration) 
                             timeoutId = setTimeout(finish, Math.min(10000, remainingMs));
                             if (img.complete && img.naturalWidth > 0) finish();
                         });
-                        for (let i = 0; i < candidateImgs.length; i++) {
-                            const img = candidateImgs[i];
-                            try {
-                                if (!img.complete || img.naturalWidth === 0) {
-                                    await waitForImage(img);
-                                }
-                                if (!img.complete || img.naturalWidth === 0) continue;
-
-                                let dataUrl = "";
-                                if ((img.src || '').startsWith('data:image/')) {
-                                    dataUrl = img.src;
-                                } else {
-                                    try {
-                                        const response = await fetch(img.src);
-                                        if (!response.ok) throw new Error('image fetch returned ' + response.status);
-                                        const blob = await response.blob();
-                                        dataUrl = await new Promise((resolve, reject) => {
-                                            const reader = new FileReader();
-                                            reader.onloadend = () => resolve(reader.result);
-                                            reader.onerror = reject;
-                                            reader.readAsDataURL(blob);
-                                        });
-                                    } catch (fetchErr) {
-                                        const canvas = document.createElement('canvas');
-                                        canvas.width = img.naturalWidth || img.width || 512;
-                                        canvas.height = img.naturalHeight || img.height || 512;
-                                        const ctx = canvas.getContext('2d');
-                                        if (!ctx) continue;
-                                        ctx.drawImage(img, 0, 0);
-                                        dataUrl = canvas.toDataURL('image/png');
+                        // A visible stop control means the current response is still
+                        // generating. Do not fetch or return a preview image while it
+                        // is present, even if the image element already reports ready.
+                        if (!generationActive && !progressPending) {
+                            for (let i = 0; i < candidateImgs.length; i++) {
+                                const img = candidateImgs[i];
+                                try {
+                                    if (!img.complete || img.naturalWidth === 0) {
+                                        await waitForImage(img);
                                     }
-                                }
+                                    if (!img.complete || img.naturalWidth === 0) continue;
 
-                                if (dataUrl && dataUrl.startsWith('data:image/')) {
-                                    imagesData.push({
-                                        index: i,
-                                        src: img.src,
-                                        alt: img.alt || "",
-                                        dataUrl: dataUrl
-                                    });
+                                    let dataUrl = "";
+                                    const src = globalThis.AskBridgeImageProgress.imageSource(img);
+                                    if (src.startsWith('data:image/')) {
+                                        dataUrl = src;
+                                    } else {
+                                        try {
+                                            const response = await fetch(src);
+                                            if (!response.ok) throw new Error('image fetch returned ' + response.status);
+                                            const blob = await response.blob();
+                                            dataUrl = await new Promise((resolve, reject) => {
+                                                const reader = new FileReader();
+                                                reader.onloadend = () => resolve(reader.result);
+                                                reader.onerror = reject;
+                                                reader.readAsDataURL(blob);
+                                            });
+                                        } catch (fetchErr) {
+                                            const canvas = document.createElement('canvas');
+                                            canvas.width = img.naturalWidth || img.width || 512;
+                                            canvas.height = img.naturalHeight || img.height || 512;
+                                            const ctx = canvas.getContext('2d');
+                                            if (!ctx) continue;
+                                            ctx.drawImage(img, 0, 0);
+                                            dataUrl = canvas.toDataURL('image/png');
+                                        }
+                                    }
+
+                                    if (dataUrl && dataUrl.startsWith('data:image/')) {
+                                        imagesData.push({
+                                            index: i,
+                                            src: src,
+                                            alt: img.alt || "",
+                                            dataUrl: dataUrl
+                                        });
+                                    }
+                                } catch (err) {
+                                    // The next scan can retry a transiently unavailable image.
                                 }
-                            } catch (err) {
-                                // The next scan can retry a transiently unavailable image.
                             }
                         }
+
+                        const allImagesReady = candidateImgs.length > 0 &&
+                            candidateImgs.every((img) =>
+                                globalThis.AskBridgeImageProgress.isImageLoadReady(img)
+                            );
+                        const decision = globalThis.AskBridgeImageProgress.imageScanDecision({
+                            generationActive,
+                            progress,
+                            candidateCount: candidateImgs.length,
+                            imageCount: imagesData.length,
+                            allImagesReady,
+                            hasImageHint,
+                            chatgptProgress: __CHATGPT_PROGRESS__
+                        });
                         window.__downloaded_images = {
-                            images: imagesData,
-                            shouldRetry: imagesData.length === 0 && hasImageHint
+                            images: decision.canReturnImages ? imagesData : [],
+                            shouldRetry: decision.shouldRetry,
+                            progress: progress.progress,
+                            markerPresent: progress.markerPresent,
+                            generationActive: generationActive,
+                            candidateCount: candidateImgs.length,
+                            readyCount: candidateImgs.filter((img) =>
+                                globalThis.AskBridgeImageProgress.isImageLoadReady(img)
+                            ).length
                         };
                         window.__downloaded_images_status = "success";
                     } catch (e) {
@@ -5406,9 +6534,26 @@ fn build_image_scan_script(latest_selector: &str, image_wait_timeout: Duration) 
                     }
                 })();
                 return { ok: true };
-            }"#
+            }"###
     .replace("__IMAGE_WAIT_TIMEOUT_MS__", &image_wait_timeout_ms.to_string())
+    .replace("__IMAGE_PROGRESS_HELPER__", image_progress_helper)
     .replace("__LATEST_SELECTOR__", latest_selector)
+    .replace("__ASSISTANT_SELECTOR__", assistant_selector)
+    .replace("__INITIAL_ASSISTANT_COUNT__", &initial_assistant_count)
+    .replace("__STOP_SELECTORS__", stop_selectors)
+    .replace("__CHATGPT_PROGRESS__", if chatgpt_progress { "true" } else { "false" })
+}
+
+/// Reports an image download failure. When the user explicitly requested
+/// image output (`-i`/`--image-output`), the images are part of the requested
+/// result, so the failure is fatal. Otherwise the Markdown reply is the
+/// result, and a failed image scan only earns a warning (issue #35).
+fn report_image_download_error(error: &str, image_output_requested: bool) {
+    if image_output_requested {
+        eprintln!("Error downloading images: {}", error);
+        std::process::exit(1);
+    }
+    eprintln!("Warning: Failed to download generated images: {}", error);
 }
 
 fn download_images_from_latest_message(
@@ -5416,6 +6561,7 @@ fn download_images_from_latest_message(
     provider: Provider,
     image_output: Option<&str>,
     image_wait_timeout: Duration,
+    initial_assistant_count: Option<usize>,
     verbose: bool,
 ) -> Result<(), String> {
     if verbose {
@@ -5423,9 +6569,18 @@ fn download_images_from_latest_message(
     }
     let latest_selector = serde_json::to_string(provider.latest_response_selector())
         .map_err(|e| format!("Failed to serialize response selector: {}", e))?;
+    let assistant_selector = serde_json::to_string(provider.assistant_selector())
+        .map_err(|e| format!("Failed to serialize assistant selector: {}", e))?;
     let mut scan_images_once = |scan_timeout: Duration| -> Result<ImageScanResult, String> {
         let scan_timeout = std::cmp::min(scan_timeout, IMAGE_SCAN_MAX_WAIT);
-        let image_scan_js = build_image_scan_script(&latest_selector, scan_timeout);
+        let image_scan_js = build_image_scan_script(
+            &latest_selector,
+            &assistant_selector,
+            initial_assistant_count,
+            provider.stop_button_selectors_json(),
+            scan_timeout,
+            provider == Provider::ChatGpt,
+        );
         let start_res = call_mcp_tool(
             config_path,
             "evaluate_script",
@@ -6239,6 +7394,7 @@ fn switch_semantic_option(
 
     let request = serde_json::json!({
         "provider": provider.to_string(),
+        "kind": kind.display_name(),
         "targetAliases": target_aliases,
         "verificationAliases": verification_aliases,
     });
@@ -6507,6 +7663,144 @@ fn switch_reasoning(
     )
 }
 
+/// ChatGPT splits its composer into "Chat" and "Work" modes. ask-bridge targets
+/// Chat, so switch back when the home composer is left in Work mode.
+fn chatgpt_chat_mode_script() -> &'static str {
+    r#"async () => {
+        const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+        const isChatMode = () => document.querySelector('form[data-chatgpt-composer]') !== null;
+        const findModeGroup = () => Array.from(document.querySelectorAll('[role="group"]'))
+            .find((group) => group.querySelectorAll(':scope > button[aria-pressed]').length === 2);
+
+        if (isChatMode()) return { status: 'chat' };
+
+        const group = findModeGroup();
+        if (!group) return { status: 'unavailable' };
+
+        const buttons = Array.from(group.querySelectorAll(':scope > button[aria-pressed]'));
+        const chatButton = buttons.find((button) =>
+            /^(chat|對話|对话|チャット|채팅)$/i.test((button.innerText || button.textContent || '').trim())
+        ) || buttons[0];
+        chatButton.click();
+
+        for (let attempt = 0; attempt < 40; attempt += 1) {
+            await sleep(125);
+            if (isChatMode()) return { status: 'switched' };
+        }
+        return { status: 'failed', pressed: chatButton.getAttribute('aria-pressed') };
+    }"#
+}
+
+fn temporary_chat_script(provider: Provider, action: &str) -> String {
+    let helper = include_str!("temporary-chat.cjs");
+    format!(
+        "() => {{\n{helper}\nreturn globalThis.AskBridgeTemporaryChat.{action}(\"{provider}\", document);\n}}"
+    )
+}
+
+/// Fail-closed temporary mode gate for `--temporary`: activate the
+/// provider's temporary mode and only return Ok once the page positively
+/// confirms it. If the mode cannot be confirmed (control missing, account
+/// not eligible, provider UI changed), the caller aborts and the prompt is
+/// never sent, so it cannot silently land in the normal chat history.
+fn ensure_temporary_chat(
+    config_path: &str,
+    provider: Provider,
+    verbose: bool,
+) -> Result<(), String> {
+    let activate = temporary_chat_script(provider, "activateTemporaryChat");
+    let res = call_mcp_tool(
+        config_path,
+        "evaluate_script",
+        serde_json::json!({ "function": activate }),
+    )?;
+    let state = parse_script_result(&res)?;
+    if state
+        .get("active")
+        .and_then(|active| active.as_bool())
+        .unwrap_or(false)
+    {
+        if verbose {
+            println!(
+                "Confirmed {} mode for {}.",
+                provider.temporary_mode_name(),
+                provider.display_name()
+            );
+        }
+        return Ok(());
+    }
+
+    // The control may render after the composer; keep polling for a positive
+    // confirmation and retry activation periodically.
+    let inspect = temporary_chat_script(provider, "inspectTemporaryChat");
+    let mut last_state = state;
+    for attempt in 0..80 {
+        thread::sleep(Duration::from_millis(125));
+        let script = if attempt > 0 && attempt % 20 == 0 {
+            &activate
+        } else {
+            &inspect
+        };
+        let res = call_mcp_tool(
+            config_path,
+            "evaluate_script",
+            serde_json::json!({ "function": script }),
+        )?;
+        last_state = parse_script_result(&res)?;
+        if last_state
+            .get("active")
+            .and_then(|active| active.as_bool())
+            .unwrap_or(false)
+        {
+            if verbose {
+                println!(
+                    "Confirmed {} mode for {}.",
+                    provider.temporary_mode_name(),
+                    provider.display_name()
+                );
+            }
+            return Ok(());
+        }
+    }
+
+    Err(format!(
+        "Could not confirm {} is in {} mode (last state: {}). Refusing to send the prompt, because it would be saved to the normal chat history. The provider UI may have changed, or this account may not offer temporary chats.",
+        provider.display_name(),
+        provider.temporary_mode_name(),
+        last_state
+    ))
+}
+
+fn ensure_chatgpt_chat_mode(config_path: &str, verbose: bool) -> Result<(), String> {
+    let res = call_mcp_tool(
+        config_path,
+        "evaluate_script",
+        serde_json::json!({ "function": chatgpt_chat_mode_script() }),
+    )?;
+    let parsed = parse_script_result(&res)?;
+    match parsed.get("status").and_then(|status| status.as_str()) {
+        Some("chat") => Ok(()),
+        Some("switched") => {
+            if verbose {
+                println!("Switched ChatGPT composer from Work to Chat mode.");
+            }
+            Ok(())
+        }
+        Some("unavailable") => {
+            if verbose {
+                println!(
+                    "ChatGPT Chat/Work mode toggle not found; continuing with the current composer."
+                );
+            }
+            Ok(())
+        }
+        _ => Err(format!(
+            "Failed to switch ChatGPT composer to Chat mode: {}",
+            parsed
+        )),
+    }
+}
+
 fn wait_for_submit_status(config_path: &str) -> Result<String, String> {
     let mut wait_cycles = 0;
     let mut status = String::from("pending");
@@ -6624,7 +7918,8 @@ fn wait_for_chatgpt_agent_menu(config_path: &str) -> Result<(), String> {
                 const rect = el.getBoundingClientRect();
                 return rect.width > 0 && rect.height > 0;
             };
-            const composer = document.querySelector('#prompt-textarea');
+            const composerSelectors = __COMPOSER_SELECTORS__;
+            const composer = composerSelectors.map((s) => document.querySelector(s)).find(Boolean);
             const composerRect = composer ? composer.getBoundingClientRect() : null;
             const isNearComposer = (el) => {
                 if (!composerRect) return true;
@@ -6643,7 +7938,11 @@ fn wait_for_chatgpt_agent_menu(config_path: &str) -> Result<(), String> {
                 .filter(Boolean);
 
             return { ok: items.length > 0, items: items.slice(0, 5) };
-        }"#;
+        }"#
+    .replace(
+        "__COMPOSER_SELECTORS__",
+        Provider::ChatGpt.composer_selectors_json(),
+    );
 
     let mut last_state = String::new();
     for _ in 0..40 {
@@ -6672,7 +7971,8 @@ fn wait_for_chatgpt_agent_menu(config_path: &str) -> Result<(), String> {
 
 fn wait_for_chatgpt_agent_selection(config_path: &str) -> Result<(), String> {
     let js = r#"() => {
-            const composer = document.querySelector('#prompt-textarea');
+            const composerSelectors = __COMPOSER_SELECTORS__;
+            const composer = composerSelectors.map((s) => document.querySelector(s)).find(Boolean);
             if (!composer) {
                 return { ok: false, error: 'composer not found' };
             }
@@ -6684,7 +7984,11 @@ fn wait_for_chatgpt_agent_selection(config_path: &str) -> Result<(), String> {
                 text: (composer.innerText || composer.textContent || '').trim(),
                 keyword: agentPill ? (agentPill.getAttribute('data-keyword') || agentPill.textContent || '').trim() : ''
             };
-        }"#;
+        }"#
+    .replace(
+        "__COMPOSER_SELECTORS__",
+        Provider::ChatGpt.composer_selectors_json(),
+    );
 
     let mut last_state = String::new();
     for _ in 0..40 {
@@ -6891,7 +8195,8 @@ fn submit_chatgpt_agent_prompt(
                 try {
                     const sendSelectors = __SEND_SELECTORS__;
                     const stopSelectors = __STOP_SELECTORS__;
-                    const el = document.querySelector('#prompt-textarea');
+                    const composerSelectors = __COMPOSER_SELECTORS__;
+                    const el = composerSelectors.map((s) => document.querySelector(s)).find(Boolean);
                     if (!el) {
                         window.__submit_status = 'error: composer not found';
                         return;
@@ -7001,6 +8306,10 @@ fn submit_chatgpt_agent_prompt(
             return true;
         }"#
     .replace(
+        "__COMPOSER_SELECTORS__",
+        Provider::ChatGpt.composer_selectors_json(),
+    )
+    .replace(
         "__SEND_SELECTORS__",
         Provider::ChatGpt.send_button_selectors_json(),
     )
@@ -7047,6 +8356,24 @@ fn ensure_provider_tab(
     headless: bool,
     verbose: bool,
 ) -> Result<(), String> {
+    ensure_provider_tab_with_url(
+        config_path,
+        provider,
+        force_new,
+        headless,
+        verbose,
+        provider.home_url(),
+    )
+}
+
+fn ensure_provider_tab_with_url(
+    config_path: &str,
+    provider: Provider,
+    force_new: bool,
+    headless: bool,
+    verbose: bool,
+    initial_url: &str,
+) -> Result<(), String> {
     if verbose {
         println!("Checking open Chrome tabs...");
     }
@@ -7072,7 +8399,7 @@ fn ensure_provider_tab(
             config_path,
             "new_page",
             serde_json::json!({
-                "url": provider.home_url()
+                "url": initial_url
             }),
         )?;
 
@@ -7178,7 +8505,7 @@ fn ensure_provider_tab(
                         config_path,
                         "navigate_page",
                         serde_json::json!({
-                            "url": provider.home_url()
+                            "url": initial_url
                         }),
                     )?;
                 } else {
@@ -7189,7 +8516,7 @@ fn ensure_provider_tab(
                         config_path,
                         "new_page",
                         serde_json::json!({
-                            "url": provider.home_url()
+                            "url": initial_url
                         }),
                     )?;
                 }
@@ -7498,7 +8825,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     FORWARD_MCP_STDERR.store(command_verbose, std::sync::atomic::Ordering::Relaxed);
 
     if matches!(cli.command, Some(Commands::Config)) {
-        if let Err(e) = run_config_command(cli.provider) {
+        if let Err(e) = run_config_command(
+            cli.provider,
+            cli.browser_path.clone(),
+            cli.browser_profile_dir.clone(),
+        ) {
             eprintln!("Error: {}", e);
             std::process::exit(1);
         }
@@ -7582,11 +8913,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => cli.headless, // Respect --headless (defaults to true) for all other commands (including Open)
     };
 
+    let browser_settings = match resolve_browser_settings(
+        cli.browser_path.as_deref(),
+        cli.browser_profile_dir.as_deref(),
+    ) {
+        Ok(settings) => settings,
+        Err(e) => {
+            eprintln!("Error: {}", e);
+            std::process::exit(1);
+        }
+    };
+
     if matches!(cli.command, Some(Commands::Close)) {
         // Identity matching against the recorded Windows command line needs the
         // same representation used at launch (UNC under WSL), so prefer the
         // launch argument and fall back to the native profile path.
-        let profile_path = match chrome_profile_launch_arg() {
+        let profile_path = match effective_chrome_profile_path(&browser_settings) {
             Ok(path) => path,
             Err(_) => match chrome_profile_path() {
                 Ok(path) => path,
@@ -7622,7 +8964,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
-    if let Err(e) = start_chrome_if_needed(is_headless, command_verbose) {
+    let restart_background = matches!(cli.command, Some(Commands::Login));
+    if let Err(e) = start_chrome_if_needed(
+        &browser_settings,
+        is_headless,
+        restart_background,
+        command_verbose,
+    ) {
         eprintln!("Error starting Chrome: {}", e);
         std::process::exit(1);
     }
@@ -7660,10 +9008,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 page_provider,
                                 cli.image_output.as_deref(),
                                 Duration::from_secs(cli.timeout),
+                                None,
                                 command_verbose,
                             ) {
-                                eprintln!("Error downloading images: {}", e);
-                                std::process::exit(1);
+                                report_image_download_error(&e, cli.image_output.is_some());
                             }
                         }
                         Err(e) => {
@@ -7730,10 +9078,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             page_provider,
                             cli.image_output.as_deref(),
                             Duration::from_secs(cli.timeout),
+                            None,
                             command_verbose,
                         ) {
-                            eprintln!("Error downloading images: {}", e);
-                            std::process::exit(1);
+                            report_image_download_error(&e, cli.image_output.is_some());
                         }
                     }
                     Err(e) => {
@@ -7775,7 +9123,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ),
                 }
                 if command_verbose {
-                    match chrome_profile_path() {
+                    match effective_chrome_profile_path(&browser_settings) {
                         Ok(profile_path) => print_chrome_diagnostics(&profile_path),
                         Err(e) => eprintln!("Warning: Failed to locate Chrome profile: {}", e),
                     }
@@ -7913,12 +9261,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
             std::process::exit(1);
         }
-    } else if let Err(e) = ensure_provider_tab(
+    } else if let Err(e) = ensure_provider_tab_with_url(
         &config_path,
         provider,
-        cli.new,
+        cli.new || cli.temporary,
         is_headless,
         command_verbose,
+        if cli.temporary {
+            provider.temporary_start_url()
+        } else {
+            provider.home_url()
+        },
     ) {
         eprintln!("Error ensuring {} tab: {}", provider.display_name(), e);
         std::process::exit(1);
@@ -7958,6 +9311,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         Err(_) => {}
+    }
+
+    if provider == Provider::ChatGpt
+        && let Err(e) = ensure_chatgpt_chat_mode(&config_path, command_verbose)
+    {
+        eprintln!("Error: {}", e);
+        std::process::exit(1);
+    }
+
+    // Temporary chats must be confirmed before anything is typed or
+    // uploaded; failing here aborts the run without sending the prompt.
+    if cli.temporary
+        && let Err(e) = ensure_temporary_chat(&config_path, provider, command_verbose)
+    {
+        eprintln!("Error: {}", e);
+        std::process::exit(1);
     }
 
     // Switch model if requested (before uploading attachments / typing the prompt)
@@ -8022,20 +9391,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut finished = false;
     let mut wait_cycles = 0;
     let mut stable_done_checks = 0;
+    let mut last_image_progress: Option<u8> = None;
+    let mut image_response_state = ChatGptImageResponseState::default();
     let spinner_frames = vec!["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
     let mut spinner_idx = 0;
+    let response_wait_timeout = Duration::from_secs(cli.timeout);
 
     let max_wait_cycles: usize =
         usize::try_from(cli.timeout.saturating_mul(10)).unwrap_or(usize::MAX);
-    while !finished && wait_cycles < max_wait_cycles {
-        // Max wait time: timeout seconds (timeout * 10 * 100ms)
+    while !finished
+        && wait_cycles < max_wait_cycles
+        && response_wait_started_at.elapsed() < response_wait_timeout
+    {
+        // Keep both a cycle guard and an elapsed-time guard. MCP calls can
+        // take longer than one polling interval, so cycles alone do not bound
+        // the user's wall-clock timeout.
         if is_terminal {
             let frame = spinner_frames[spinner_idx % spinner_frames.len()];
-            print!(
-                "\r\x1b[1;36m{}\x1b[0m 正在等待 {} 回應...",
-                frame,
-                provider.display_name()
-            );
+            if let Some(progress) = last_image_progress {
+                print!(
+                    "\r\x1b[K\x1b[1;36m{}\x1b[0m 正在等待 {} 回應... 圖片 {}%",
+                    frame,
+                    provider.display_name(),
+                    progress
+                );
+            } else {
+                print!(
+                    "\r\x1b[K\x1b[1;36m{}\x1b[0m 正在等待 {} 回應...",
+                    frame,
+                    provider.display_name()
+                );
+            }
             io::stdout().flush()?;
             spinner_idx += 1;
         }
@@ -8044,7 +9430,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let stop_selectors = provider.stop_button_selectors_json();
             let assistant_selector = serde_json::to_string(provider.assistant_selector())
                 .map_err(|e| format!("Failed to serialize assistant selector: {}", e))?;
-            let response_check_js = r#"() => {
+            let image_progress_helper = include_str!("image-progress.cjs");
+            let response_check_js = r###"() => {
+                    __IMAGE_PROGRESS_HELPER__
                     const stopSelectors = __STOP_SELECTORS__;
                     const isVisible = (el) => {
                         if (!el || el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
@@ -8055,21 +9443,78 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     };
                     const stopButton = stopSelectors.map((selector) => document.querySelector(selector)).find(isVisible);
                     const messages = document.querySelectorAll(__ASSISTANT_SELECTOR__);
-                    const isNew = messages.length > __INITIAL_COUNT__;
-                    
-                    if (isVisible(stopButton)) {
+                    const rawIsNew = messages.length > __INITIAL_COUNT__;
+                    const progress = __CHATGPT_PROGRESS__
+                        ? globalThis.AskBridgeImageProgress.inspectActiveImageProgress({
+                            assistantSelector: __ASSISTANT_SELECTOR__,
+                            initialAssistantCount: __INITIAL_COUNT__
+                        })
+                        : {
+                            isNew: rawIsNew,
+                            markerPresent: false,
+                            progress: null,
+                            progressState: 'none',
+                            candidateCount: 0,
+                            readyCount: 0,
+                            allReady: false
+                        };
+                    const isNew = __CHATGPT_PROGRESS__ ? progress.isNew : rawIsNew;
+                    const progressPending = __CHATGPT_PROGRESS__ && progress.markerPresent &&
+                        (progress.progress == null || progress.progress < 100);
+                    const progressAt100 = __CHATGPT_PROGRESS__ &&
+                        progress.markerPresent && progress.progress === 100;
+                    const progressBlocksCompletion = __CHATGPT_PROGRESS__ &&
+                        globalThis.AskBridgeImageProgress.progressBlocksCompletion(progress);
+
+                    if (isVisible(stopButton) || progressBlocksCompletion) {
+                        return {
+                            status: "generating",
+                            isNew: isNew,
+                            imageProgress: progress.progress,
+                            imageProgressState: progress.progressState,
+                            imageProgressMarkerPresent: progress.markerPresent,
+                            imageCandidateCount: progress.candidateCount,
+                            imageReadyCount: progress.readyCount
+                        };
+                    }
+
+                    // ChatGPT marks a streaming turn as in_progress until the
+                    // final answer is complete.
+                    const turnStates = document.querySelectorAll('[data-talvt-turn-state]');
+                    const latestTurnState = turnStates.length > 0
+                        ? turnStates[turnStates.length - 1].getAttribute('data-talvt-turn-state')
+                        : '';
+                    if (latestTurnState === 'in_progress') {
                         return { status: "generating", isNew: isNew };
                     }
-                    
+
                     if (isNew) {
-                        return { status: "done", isNew: isNew };
+                        return {
+                            status: "done",
+                            isNew: isNew,
+                            imageProgress: progress.progress,
+                            imageProgressState: progress.progressState,
+                            imageProgressMarkerPresent: progress.markerPresent,
+                            imageCandidateCount: progress.candidateCount,
+                            imageReadyCount: progress.readyCount
+                        };
                     }
                     
-                    return { status: "waiting", isNew: isNew };
-                }"#
+                    return {
+                        status: "waiting",
+                        isNew: isNew,
+                        imageProgress: progress.progress,
+                        imageProgressState: progress.progressState,
+                        imageProgressMarkerPresent: progress.markerPresent,
+                        imageCandidateCount: progress.candidateCount,
+                        imageReadyCount: progress.readyCount
+                    };
+                }"###
+            .replace("__IMAGE_PROGRESS_HELPER__", image_progress_helper)
             .replace("__STOP_SELECTORS__", stop_selectors)
             .replace("__ASSISTANT_SELECTOR__", &assistant_selector)
-            .replace("__INITIAL_COUNT__", &initial_assistant_count.to_string());
+            .replace("__INITIAL_COUNT__", &initial_assistant_count.to_string())
+            .replace("__CHATGPT_PROGRESS__", if provider == Provider::ChatGpt { "true" } else { "false" });
             let check_res = match call_mcp_tool(
                 &config_path,
                 "evaluate_script",
@@ -8079,6 +9524,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ) {
                 Ok(res) => res,
                 Err(e) => {
+                    stable_done_checks = 0;
                     if command_verbose {
                         eprintln!(
                             "Warning: Failed to poll {} response: {}",
@@ -8086,15 +9532,43 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             e
                         );
                     }
-                    thread::sleep(Duration::from_millis(100));
+                    let remaining =
+                        response_wait_timeout.saturating_sub(response_wait_started_at.elapsed());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    thread::sleep(std::cmp::min(Duration::from_millis(100), remaining));
                     wait_cycles += 1;
                     continue;
                 }
             };
 
+            if response_wait_started_at.elapsed() >= response_wait_timeout {
+                break;
+            }
+
             if let Ok(parsed) = parse_script_result(&check_res) {
                 let status = parsed["status"].as_str().unwrap_or("waiting");
                 let is_new = parsed["isNew"].as_bool().unwrap_or(false);
+                if provider == Provider::ChatGpt {
+                    image_response_state.observe(&parsed);
+                    let progress = parsed["imageProgress"]
+                        .as_u64()
+                        .and_then(|value| u8::try_from(value).ok());
+                    if progress != last_image_progress {
+                        if command_verbose {
+                            if is_terminal {
+                                print!("\r\x1b[K");
+                            }
+                            if let Some(value) = progress {
+                                println!("ChatGPT 圖片生成進度：{}%", value);
+                            } else if last_image_progress.is_some() {
+                                println!("ChatGPT 圖片生成進度標記已消失，等待圖片載入完成...");
+                            }
+                        }
+                        last_image_progress = progress;
+                    }
+                }
 
                 if status == "done" && is_new {
                     stable_done_checks += 1;
@@ -8104,10 +9578,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     stable_done_checks = 0;
                 }
+            } else {
+                stable_done_checks = 0;
             }
         }
 
-        thread::sleep(Duration::from_millis(100));
+        let remaining = response_wait_timeout.saturating_sub(response_wait_started_at.elapsed());
+        if remaining.is_zero() {
+            break;
+        }
+        thread::sleep(std::cmp::min(Duration::from_millis(100), remaining));
         wait_cycles += 1;
     }
 
@@ -8157,6 +9637,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             provider,
             cli.image_output.as_deref(),
             image_wait_timeout,
+            Some(initial_assistant_count),
             command_verbose,
         ) {
             image_download_error = Some(e);
@@ -8183,17 +9664,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    if let Some(error) = image_download_error {
-        eprintln!("Error downloading images: {}", error);
-        std::process::exit(1);
-    }
+    image_response_state.ensure_completed(finished)?;
 
+    // Write the Markdown reply before reporting any image failure, so a
+    // failed image scan can never discard a completed response (issue #35).
     if let Some(ref output_path) = cli.output {
         if let Err(e) = std::fs::write(output_path, &last_markdown) {
             eprintln!("Error writing output file: {}", e);
         } else if command_verbose {
             println!("Successfully wrote Markdown response to {}", output_path);
         }
+    }
+
+    if let Some(error) = image_download_error {
+        report_image_download_error(&error, cli.image_output.is_some());
     }
 
     Ok(())
